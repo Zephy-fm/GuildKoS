@@ -14,6 +14,7 @@ A lightweight, standalone guild-shared **Kill on Sight (KoS)** and **Watch List*
 ## Features
 
 - **Guild-Shared KoS & Watch Lists**: Maintain separate **Kill on Sight** (enemy faction) and **Watch List** (any faction) rosters scoped per realm and guild.
+- **Open-World Only Live Tracking**: Live detection, alerts, tooltips, Recent Sightings, and kill tracking operate strictly in the open world — automatically pausing in battlegrounds, arenas, dungeons, and raids while UI management and background guild sync continue to work.
 - **Full Two-Part Name Support**: Handles `Firstname Lastname` names cleanly across slash commands, tooltips, combat detection, click-to-target macros, and guild sync.
 - **Tooltip Tagging**: Hovering over listed players displays `Kill on Sight:` (red) or `Watched:` (dark yellow) along with the reason and class-colored guild member who added them.
 - **KoS Detection Alerts & Rate Limiting**:

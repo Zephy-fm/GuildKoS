@@ -161,6 +161,35 @@ function NS.Print(msg)
     end
 end
 
+-- Return true only when the player is in the open world (not in a BG, arena, or instance)
+function NS.IsInOpenWorld()
+    if C_PvP and type(C_PvP.IsBattleground) == "function" then
+        local ok, isBG = pcall(C_PvP.IsBattleground)
+        if ok and isBG then
+            return false
+        end
+    end
+    if C_PvP and type(C_PvP.IsArena) == "function" then
+        local ok, isArena = pcall(C_PvP.IsArena)
+        if ok and isArena then
+            return false
+        end
+    end
+    if type(UnitInBattleground) == "function" then
+        local ok, inBG = pcall(UnitInBattleground, "player")
+        if ok and inBG then
+            return false
+        end
+    end
+    if type(IsInInstance) == "function" then
+        local ok, inInstance, instanceType = pcall(IsInInstance)
+        if ok and (inInstance == true or (instanceType and instanceType ~= "" and instanceType ~= "none")) then
+            return false
+        end
+    end
+    return true
+end
+
 -- Check whether the local player is a guild leader or officer
 function NS.IsPlayerOfficer()
     if not IsInGuild or not IsInGuild() then
@@ -319,6 +348,7 @@ end
 
 lifecycleFrame:RegisterEvent("ADDON_LOADED")
 lifecycleFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+lifecycleFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 lifecycleFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
 lifecycleFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
 
@@ -353,12 +383,15 @@ lifecycleFrame:SetScript("OnEvent", function(_, event, arg1)
         RequestGuildRosterUpdate()
         lastGuildKey = NS.GetGuildKey()
         NS.FireCallback("LIST_UPDATED")
+        NS.FireCallback("WORLD_STATE_CHANGED", NS.IsInOpenWorld())
 
         if not initialSyncScheduled then
             initialSyncScheduled = true
             local jitterDelay = 2.5 + math.random() * 1.5
             ScheduleSync(jitterDelay)
         end
+    elseif event == "ZONE_CHANGED_NEW_AREA" then
+        NS.FireCallback("WORLD_STATE_CHANGED", NS.IsInOpenWorld())
     elseif event == "PLAYER_GUILD_UPDATE" then
         RequestGuildRosterUpdate()
         local currentGuildKey = NS.GetGuildKey()

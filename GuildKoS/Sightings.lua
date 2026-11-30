@@ -51,6 +51,7 @@ local pendingSecureUpdate = false
 local lastCountdownTick = 0
 local alertElapsed = 0
 local alertActive = false
+local alertIsTest = false
 
 local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     if target and target.SetBackdrop then
@@ -64,6 +65,22 @@ end
 
 local function IsLockedDown()
     return type(InCombatLockdown) == "function" and InCombatLockdown()
+end
+
+local function IsOpenWorld()
+    return not NS.IsInOpenWorld or (NS.IsInOpenWorld() and true or false)
+end
+
+local function HideLiveAlert()
+    if alertIsTest then
+        return
+    end
+    alertActive = false
+    alertElapsed = 0
+    if alertFrame then
+        alertFrame:SetAlpha(0)
+        alertFrame:Hide()
+    end
 end
 
 local function GetSettingsSafe()
@@ -467,6 +484,7 @@ local function EnsureAlertFrame()
             self:SetAlpha(math.max(0, 1.0 - fadeProgress))
         else
             alertActive = false
+            alertIsTest = false
             self:SetAlpha(0)
             self:Hide()
         end
@@ -485,7 +503,7 @@ function Sightings:UpdateVisibility()
     end
 
     local settings = GetSettingsSafe()
-    local shouldShow = settings and settings.showRecentSightings == true
+    local shouldShow = (settings and settings.showRecentSightings == true) and IsOpenWorld()
     local isLocked = settings and settings.lockSightings == true
 
     -- Update non-secure hint text immediately (safe in combat)
@@ -586,6 +604,9 @@ function Sightings:ShowAlert(entry, isTest)
     if not entry then
         return
     end
+    if not isTest and not IsOpenWorld() then
+        return
+    end
 
     local f = EnsureAlertFrame()
 
@@ -609,6 +630,7 @@ function Sightings:ShowAlert(entry, isTest)
 
     alertElapsed = 0
     alertActive = true
+    alertIsTest = isTest and true or false
     f:SetAlpha(0)
     f:Show()
 end
@@ -644,6 +666,16 @@ function Sightings:Init()
             if sightingsFrame and sightingsFrame:IsShown() then
                 Sightings:Refresh()
             end
+        end)
+        NS.RegisterCallback("WORLD_STATE_CHANGED", function(isOpenWorld)
+            local openWorld = isOpenWorld
+            if openWorld == nil then
+                openWorld = IsOpenWorld()
+            end
+            if not openWorld then
+                HideLiveAlert()
+            end
+            Sightings:UpdateVisibility()
         end)
     end
 

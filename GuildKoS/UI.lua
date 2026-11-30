@@ -1024,39 +1024,47 @@ local function BuildSettingsView(contentArea)
     ApplyBackdrop(panelBg, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
     local alertsHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    alertsHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -12)
+    alertsHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -10)
     alertsHeader:SetTextColor(1.0, 0.82, 0.0)
     alertsHeader:SetText("Alerts & Recent Sightings")
 
-    CreateSettingCheckbox(panelBg, "showRecentSightings", "Show Recent Sightings window (KoS only)", -34, function()
+    CreateSettingCheckbox(panelBg, "showRecentSightings", "Show Recent Sightings window (KoS only)", -30, function()
         if NS.Sightings and NS.Sightings.UpdateVisibility then
             NS.Sightings:UpdateVisibility()
         end
     end)
 
-    CreateSettingCheckbox(panelBg, "lockSightings", "Lock Recent Sightings window position", -60, function()
+    CreateSettingCheckbox(panelBg, "lockSightings", "Lock Recent Sightings window position", -54, function()
         if NS.Sightings and NS.Sightings.UpdateVisibility then
             NS.Sightings:UpdateVisibility()
         end
     end)
 
-    CreateSettingCheckbox(panelBg, "kosAlertEnabled", "Enable KoS detection UI alert banner", -86)
-    CreateSettingCheckbox(panelBg, "kosAlertSound", "Play KoS detection alert sound", -112)
-    CreateSettingCheckbox(panelBg, "watchAlertSound", "Play Watched detection alert sound", -138)
+    CreateSettingCheckbox(panelBg, "kosAlertEnabled", "Enable KoS detection UI alert banner", -78)
+    CreateSettingCheckbox(panelBg, "kosAlertSound", "Play KoS detection alert sound", -102)
+    CreateSettingCheckbox(panelBg, "watchAlertSound", "Play Watched detection alert sound", -126)
+
+    local openWorldNote = panelBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    openWorldNote:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -154)
+    openWorldNote:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -154)
+    openWorldNote:SetJustifyH("LEFT")
+    openWorldNote:SetWordWrap(true)
+    openWorldNote:SetTextColor(0.82, 0.75, 0.56)
+    openWorldNote:SetText("Open-world only: live detection, alerts, tooltips, sightings, and kill tracking pause automatically in battlegrounds and instances.")
 
     local divider = panelBg:CreateTexture(nil, "ARTWORK")
     divider:SetHeight(1)
-    divider:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -170)
-    divider:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -170)
+    divider:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -188)
+    divider:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -188)
     divider:SetColorTexture(0.65, 0.54, 0.24, 0.45)
 
     local generalHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    generalHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -180)
+    generalHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -197)
     generalHeader:SetTextColor(1.0, 0.82, 0.0)
     generalHeader:SetText("Chat & Interface")
 
-    CreateSettingCheckbox(panelBg, "showKillAnnouncements", "Show Guild KoS Kill announcements in chat", -202)
-    CreateSettingCheckbox(panelBg, "showMinimapButton", "Show Minimap button", -228, function()
+    CreateSettingCheckbox(panelBg, "showKillAnnouncements", "Show Guild KoS Kill announcements in chat", -216)
+    CreateSettingCheckbox(panelBg, "showMinimapButton", "Show Minimap button", -240, function()
         if NS.Minimap and NS.Minimap.UpdateVisibility then
             NS.Minimap:UpdateVisibility()
         end
@@ -1064,14 +1072,14 @@ local function BuildSettingsView(contentArea)
 
     local divider2 = panelBg:CreateTexture(nil, "ARTWORK")
     divider2:SetHeight(1)
-    divider2:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -262)
-    divider2:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -262)
+    divider2:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -270)
+    divider2:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -270)
     divider2:SetColorTexture(0.65, 0.54, 0.24, 0.45)
 
     -- Action buttons
     local testAlertBtn = CreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
     testAlertBtn:SetSize(136, 24)
-    testAlertBtn:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -276)
+    testAlertBtn:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -282)
     testAlertBtn:SetText("Test KoS Alert")
     testAlertBtn:SetScript("OnClick", function()
         if NS.Detector and NS.Detector.TriggerTestAlert then
@@ -1100,12 +1108,13 @@ local function BuildSettingsView(contentArea)
 
     local syncStatusText = panelBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
     syncStatusText:SetPoint("TOPLEFT", testAlertBtn, "BOTTOMLEFT", 2, -10)
-    syncStatusText:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -310)
+    syncStatusText:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -316)
     syncStatusText:SetJustifyH("LEFT")
     syncStatusText:SetTextColor(0.75, 0.77, 0.82)
     syncStatusText:SetText("Guild Sync: 0 peers seen  |  Last sync: Never")
 
     mainFrame.settingsView = settingsView
+    mainFrame.openWorldNote = openWorldNote
     mainFrame.syncStatusText = syncStatusText
 end
 

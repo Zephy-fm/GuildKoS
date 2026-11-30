@@ -32,6 +32,9 @@ local function EnsureClearHooks(tooltip)
 end
 
 local function OnTooltipUnit(tooltip)
+    if NS.IsInOpenWorld and not NS.IsInOpenWorld() then
+        return
+    end
     tooltip = tooltip or GameTooltip
     if not tooltip then
         return

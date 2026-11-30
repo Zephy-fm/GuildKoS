@@ -23,6 +23,10 @@ local function IsSecret(value)
     return type(issecretvalue) == "function" and issecretvalue(value)
 end
 
+local function IsOpenWorld()
+    return not NS.IsInOpenWorld or NS.IsInOpenWorld()
+end
+
 local function SanitizeZone(zone)
     if type(zone) ~= "string" or IsSecret(zone) then
         return nil
@@ -172,7 +176,7 @@ local function FlushKillBucket(victimKey)
     end
 
     local settings = (NS.DB and NS.DB:GetSettings()) or {}
-    if settings.showKillAnnouncements == false then
+    if settings.showKillAnnouncements == false or not IsOpenWorld() then
         return
     end
 
@@ -202,6 +206,9 @@ local function FlushKillBucket(victimKey)
 end
 
 local function HandleDetectedEntry(entry, classFile)
+    if not IsOpenWorld() then
+        return
+    end
     if not entry then
         return
     end
@@ -275,6 +282,9 @@ local function HandleDetectedEntry(entry, classFile)
 end
 
 local function CheckRawName(rawName, classFile)
+    if not IsOpenWorld() then
+        return
+    end
     if not rawName or IsSecret(rawName) or type(rawName) ~= "string" then
         return
     end
@@ -296,6 +306,9 @@ local function CheckRawName(rawName, classFile)
 end
 
 local function ScanUnit(unit)
+    if not IsOpenWorld() then
+        return
+    end
     if not unit or IsSecret(unit) or type(unit) ~= "string" then
         return
     end
@@ -338,6 +351,9 @@ local function ScanUnit(unit)
 end
 
 local function RecordDirectKill(victimRawName)
+    if not IsOpenWorld() then
+        return
+    end
     if not victimRawName or IsSecret(victimRawName) or type(victimRawName) ~= "string" then
         return
     end
@@ -477,7 +493,21 @@ local function OnListUpdated()
     end
 end
 
+local function OnWorldStateChanged(isOpenWorld)
+    if isOpenWorld == nil then
+        isOpenWorld = IsOpenWorld()
+    end
+    if not isOpenWorld then
+        recentSightings = {}
+        StopCleanupTicker()
+        RefreshSightingsUI(true)
+    end
+end
+
 local function OnEvent(_, event, arg1)
+    if not IsOpenWorld() then
+        return
+    end
     if event == "UPDATE_MOUSEOVER_UNIT" then
         ScanUnit("mouseover")
     elseif event == "PLAYER_TARGET_CHANGED" then
@@ -572,6 +602,10 @@ function Detector:HandleIncomingKill(victimName, killerName, killerClass, zone)
 end
 
 function Detector:GetRecentSightings()
+    if not IsOpenWorld() then
+        return {}
+    end
+
     local now = Now()
     local list = {}
 
@@ -634,5 +668,6 @@ function Detector:Init()
 
     if NS.RegisterCallback then
         NS.RegisterCallback("LIST_UPDATED", OnListUpdated)
+        NS.RegisterCallback("WORLD_STATE_CHANGED", OnWorldStateChanged)
     end
 end
