@@ -1,0 +1,17 @@
+## Interface: 16001
+## Title: GuildKoS
+## Notes: Lightweight guild-shared Kill on Sight and Watch list for WoW Forever.
+## Author: GuildKoS
+## Version: 1.0.0
+## SavedVariables: GuildKoSDB
+
+Core.lua
+Database.lua
+Comm.lua
+Detector.lua
+Tooltip.lua
+Popup.lua
+Sightings.lua
+UI.lua
+Minimap.lua
+Commands.lua

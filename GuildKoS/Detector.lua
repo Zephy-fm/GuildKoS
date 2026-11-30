@@ -1,0 +1,638 @@
+local addonName, NS = ...
+
+NS.Detector = {}
+local Detector = NS.Detector
+
+-- Runtime state
+local recentSightings = {}
+local lastKosAlertByPlayer = {}
+local lastKosAlertGlobal = nil
+local lastWatchAlertByPlayer = {}
+local lastWatchAlertGlobal = nil
+local lastOutboundKill = {}
+local lastKillAnnounced = {}
+local pendingKills = {}
+
+local cleanupTicker = nil
+local eventFrame = nil
+local initialized = false
+local lastSightingUIRefresh = 0
+local selfKillPattern = nil
+
+local function IsSecret(value)
+    return type(issecretvalue) == "function" and issecretvalue(value)
+end
+
+local function SanitizeZone(zone)
+    if type(zone) ~= "string" or IsSecret(zone) then
+        return nil
+    end
+    local cleaned = string.gsub(zone, "[\r\n\t]+", " ")
+    cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+    if not cleaned or cleaned == "" then
+        return nil
+    end
+    if #cleaned > 32 then
+        cleaned = string.sub(cleaned, 1, 32)
+        cleaned = string.match(cleaned, "^%s*(.-)%s*$")
+        if not cleaned or cleaned == "" then
+            return nil
+        end
+    end
+    return cleaned
+end
+
+local function GetCurrentZoneName()
+    local zone = nil
+    if type(GetRealZoneText) == "function" then
+        local ok, value = pcall(GetRealZoneText)
+        if ok and type(value) == "string" and not IsSecret(value) then
+            zone = SanitizeZone(value)
+        end
+    end
+    if not zone and type(GetZoneText) == "function" then
+        local ok, value = pcall(GetZoneText)
+        if ok and type(value) == "string" and not IsSecret(value) then
+            zone = SanitizeZone(value)
+        end
+    end
+    return zone or ""
+end
+
+local function Now()
+    return (type(GetTime) == "function" and GetTime()) or 0
+end
+
+local function PlayAlertSound(soundID)
+    if type(PlaySound) == "function" and soundID then
+        pcall(PlaySound, soundID, "Master")
+    end
+end
+
+local function RefreshSightingsUI(force)
+    if not (NS.Sightings and NS.Sightings.Refresh) then
+        return
+    end
+    local now = Now()
+    if not force and (now - lastSightingUIRefresh) < 0.2 then
+        return
+    end
+    lastSightingUIRefresh = now
+    pcall(NS.Sightings.Refresh, NS.Sightings)
+end
+
+local function StopCleanupTicker()
+    if cleanupTicker then
+        if cleanupTicker.Cancel then
+            cleanupTicker:Cancel()
+        end
+        cleanupTicker = nil
+    end
+end
+
+local function CleanupExpiredSightings()
+    local now = Now()
+    local removed = false
+
+    for key, sighting in pairs(recentSightings) do
+        if not sighting.expiresAt or sighting.expiresAt <= now then
+            recentSightings[key] = nil
+            removed = true
+        end
+    end
+
+    if next(recentSightings) == nil then
+        StopCleanupTicker()
+    end
+
+    if removed then
+        RefreshSightingsUI(true)
+    end
+end
+
+local function EnsureCleanupTicker()
+    if cleanupTicker or next(recentSightings) == nil then
+        return
+    end
+    if C_Timer and C_Timer.NewTicker then
+        cleanupTicker = C_Timer.NewTicker(1, CleanupExpiredSightings)
+    end
+end
+
+local function BuildSelfKillPattern()
+    local template = (type(SELFKILLOTHER) == "string" and SELFKILLOTHER ~= "") and SELFKILLOTHER or "You have slain %s!"
+    local escaped = string.gsub(template, "([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+    escaped = string.gsub(escaped, "%%%%%d+%%%$s", "(.+)")
+    escaped = string.gsub(escaped, "%%%%s", "(.+)")
+    return "^" .. escaped .. "$"
+end
+
+local function FormatKillerList(killers)
+    local colored = {}
+    for i = 1, #killers do
+        local killer = killers[i]
+        colored[i] = NS.ColorByClass(killer.name, killer.classFile)
+    end
+
+    local count = #colored
+    if count == 0 then
+        return ""
+    elseif count == 1 then
+        return colored[1]
+    elseif count == 2 then
+        return colored[1] .. " & " .. colored[2]
+    else
+        return table.concat(colored, ", ", 1, count - 1) .. " & " .. colored[count]
+    end
+end
+
+local function PrintChatLine(msg)
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage(msg)
+    elseif type(print) == "function" then
+        print(msg)
+    end
+end
+
+local function FlushKillBucket(victimKey)
+    local bucket = pendingKills[victimKey]
+    if not bucket then
+        return
+    end
+    pendingKills[victimKey] = nil
+
+    if #bucket.killers == 0 then
+        return
+    end
+
+    lastKillAnnounced[victimKey] = Now()
+
+    if NS.DB and NS.DB.RecordKill then
+        NS.DB:RecordKill(victimKey, bucket.killers, bucket.timestamp or time(), bucket.zone, false)
+    end
+
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    if settings.showKillAnnouncements == false then
+        return
+    end
+
+    local entry = NS.DB and NS.DB:GetEntry(victimKey)
+    local victimName = (entry and entry.name) or bucket.victimName
+    local victimClass = (entry and entry.targetClass) or bucket.victimClass
+    local reason = (entry and entry.reason) or bucket.reason
+    local addedBy = (entry and entry.addedBy) or bucket.addedBy or "Unknown"
+    local addedByClass = (entry and entry.addedByClass) or bucket.addedByClass
+
+    local victimText
+    if victimClass and victimClass ~= "" then
+        victimText = NS.ColorByClass(victimName, victimClass)
+    else
+        victimText = "|cffff4444" .. victimName .. "|r"
+    end
+
+    local killersText = FormatKillerList(bucket.killers)
+    local reasonText = (reason and reason ~= "") and reason or "No reason given"
+    local adderColored = NS.ColorByClass(addedBy, addedByClass)
+
+    local line1 = string.format("|cffff3333Guild KoS Kill:|r %s killed by %s", victimText, killersText)
+    local line2 = string.format("%s (added by %s)", reasonText, adderColored)
+
+    PrintChatLine(line1)
+    PrintChatLine(line2)
+end
+
+local function HandleDetectedEntry(entry, classFile)
+    if not entry then
+        return
+    end
+
+    local validClass = (type(classFile) == "string" and not IsSecret(classFile) and classFile ~= "") and classFile or nil
+    if validClass and NS.DB and NS.DB.UpdateTargetClass then
+        NS.DB:UpdateTargetClass(entry.key, validClass)
+    end
+
+    local effectiveClass = validClass or entry.targetClass
+    local now = Now()
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    local playerCD = NS.ALERT_PLAYER_COOLDOWN or 300
+    local globalCD = NS.ALERT_GLOBAL_COOLDOWN or 60
+
+    if entry.listType == NS.LIST_KOS then
+        local existing = recentSightings[entry.key]
+        local isNewOrChanged = (not existing) or (existing.targetClass ~= effectiveClass)
+
+        recentSightings[entry.key] = {
+            key = entry.key,
+            name = entry.name,
+            targetClass = effectiveClass,
+            reason = entry.reason,
+            addedBy = entry.addedBy,
+            addedByClass = entry.addedByClass,
+            lastSeen = now,
+            expiresAt = now + (NS.SIGHTING_DURATION or 30),
+        }
+
+        EnsureCleanupTicker()
+        RefreshSightingsUI(isNewOrChanged)
+
+        local lastPlayer = lastKosAlertByPlayer[entry.key]
+        local playerReady = (not lastPlayer) or ((now - lastPlayer) >= playerCD)
+        local globalReady = (not lastKosAlertGlobal) or ((now - lastKosAlertGlobal) >= globalCD)
+
+        if playerReady and globalReady and (settings.kosAlertEnabled or settings.kosAlertSound) then
+            lastKosAlertByPlayer[entry.key] = now
+            lastKosAlertGlobal = now
+
+            if NS.FireCallback then
+                NS.FireCallback("ALERT_TRIGGERED", entry, false)
+            end
+
+            if settings.kosAlertEnabled and NS.Sightings and NS.Sightings.ShowAlert then
+                pcall(NS.Sightings.ShowAlert, NS.Sightings, entry, false)
+            end
+
+            if settings.kosAlertSound then
+                local soundID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
+                PlayAlertSound(soundID)
+            end
+        end
+    elseif entry.listType == NS.LIST_WATCH then
+        -- Watched players NEVER trigger a UI alert and NEVER enter Recent Sightings.
+        if settings.watchAlertSound then
+            local lastPlayer = lastWatchAlertByPlayer[entry.key]
+            local playerReady = (not lastPlayer) or ((now - lastPlayer) >= playerCD)
+            local globalReady = (not lastWatchAlertGlobal) or ((now - lastWatchAlertGlobal) >= globalCD)
+
+            if playerReady and globalReady then
+                lastWatchAlertByPlayer[entry.key] = now
+                lastWatchAlertGlobal = now
+
+                local soundID = (SOUNDKIT and SOUNDKIT.MAP_PING) or 3175
+                PlayAlertSound(soundID)
+            end
+        end
+    end
+end
+
+local function CheckRawName(rawName, classFile)
+    if not rawName or IsSecret(rawName) or type(rawName) ~= "string" then
+        return
+    end
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local key = NS.NameKey(rawName)
+    if not key then
+        return
+    end
+
+    local entry = NS.DB:GetEntry(key)
+    if not entry then
+        return
+    end
+
+    HandleDetectedEntry(entry, classFile)
+end
+
+local function ScanUnit(unit)
+    if not unit or IsSecret(unit) or type(unit) ~= "string" then
+        return
+    end
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local okExists, exists = pcall(UnitExists, unit)
+    if not okExists or IsSecret(exists) or not exists then
+        return
+    end
+
+    local okPlayer, isPlayer = pcall(UnitIsPlayer, unit)
+    if not okPlayer or IsSecret(isPlayer) or not isPlayer then
+        return
+    end
+
+    local normName = NS.GetUnitNameNormalized(unit)
+    if not normName then
+        return
+    end
+
+    local key = NS.NameKey(normName)
+    if not key then
+        return
+    end
+
+    local entry = NS.DB:GetEntry(key)
+    if not entry then
+        return
+    end
+
+    local classFile = nil
+    local okClass, _, cf = pcall(UnitClass, unit)
+    if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
+        classFile = cf
+    end
+
+    HandleDetectedEntry(entry, classFile)
+end
+
+local function RecordDirectKill(victimRawName)
+    if not victimRawName or IsSecret(victimRawName) or type(victimRawName) ~= "string" then
+        return
+    end
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local victimKey = NS.NameKey(victimRawName)
+    if not victimKey then
+        return
+    end
+
+    local entry = NS.DB:GetEntry(victimKey)
+    if not entry or entry.listType ~= NS.LIST_KOS then
+        return
+    end
+
+    local now = Now()
+    local cooldown = NS.KILL_COOLDOWN or 5
+    local lastSent = lastOutboundKill[victimKey]
+    if lastSent and (now - lastSent) < cooldown then
+        return
+    end
+    lastOutboundKill[victimKey] = now
+
+    local playerName, playerClass = NS.GetPlayerInfo()
+    if not playerName then
+        return
+    end
+
+    local zone = GetCurrentZoneName()
+
+    if NS.Comm and NS.Comm.BroadcastKill then
+        NS.Comm:BroadcastKill(entry.name, playerName, playerClass, zone)
+    end
+
+    Detector:HandleIncomingKill(entry.name, playerName, playerClass, zone)
+end
+
+local function IsHostilePlayerFlags(flags)
+    if type(flags) ~= "number" or IsSecret(flags) then
+        return false
+    end
+    if not (bit and bit.band) then
+        return false
+    end
+
+    local playerMask = COMBATLOG_OBJECT_TYPE_PLAYER or 0x00000400
+    local hostileMask = COMBATLOG_OBJECT_REACTION_HOSTILE or 0x00000040
+    return bit.band(flags, playerMask) > 0 and bit.band(flags, hostileMask) > 0
+end
+
+local function IsPlayerFlags(flags)
+    if type(flags) ~= "number" or IsSecret(flags) then
+        return true
+    end
+    if not (bit and bit.band) then
+        return true
+    end
+
+    local playerMask = COMBATLOG_OBJECT_TYPE_PLAYER or 0x00000400
+    return bit.band(flags, playerMask) > 0
+end
+
+local function HandleCombatLogEvent()
+    if type(CombatLogGetCurrentEventInfo) ~= "function" then
+        return
+    end
+
+    local ok, _, subevent, _, sourceGUID, sourceName, sourceFlags, _, _, destName, destFlags = pcall(CombatLogGetCurrentEventInfo)
+    if not ok then
+        return
+    end
+
+    if sourceName and not IsSecret(sourceName) and IsHostilePlayerFlags(sourceFlags) then
+        CheckRawName(sourceName, nil)
+    end
+
+    if destName and not IsSecret(destName) and IsHostilePlayerFlags(destFlags) then
+        CheckRawName(destName, nil)
+    end
+
+    if not IsSecret(subevent) and subevent == "PARTY_KILL" then
+        if sourceGUID and not IsSecret(sourceGUID) and destName and not IsSecret(destName) then
+            local okGUID, playerGUID = pcall(UnitGUID, "player")
+            if okGUID and playerGUID and not IsSecret(playerGUID) and sourceGUID == playerGUID then
+                if IsPlayerFlags(destFlags) then
+                    RecordDirectKill(destName)
+                end
+            end
+        end
+    end
+end
+
+local function HandleHostileDeathChat(msg)
+    if type(msg) ~= "string" or IsSecret(msg) then
+        return
+    end
+
+    if not selfKillPattern then
+        selfKillPattern = BuildSelfKillPattern()
+    end
+
+    local victimName = string.match(msg, selfKillPattern)
+    if victimName and victimName ~= "" then
+        RecordDirectKill(victimName)
+    end
+end
+
+local function OnListUpdated()
+    if next(recentSightings) == nil or not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local changed = false
+    for key, sighting in pairs(recentSightings) do
+        local entry = NS.DB:GetEntry(key)
+        if not entry or entry.listType ~= NS.LIST_KOS then
+            recentSightings[key] = nil
+            changed = true
+        else
+            sighting.name = entry.name
+            sighting.targetClass = entry.targetClass or sighting.targetClass
+            sighting.reason = entry.reason
+            sighting.addedBy = entry.addedBy
+            sighting.addedByClass = entry.addedByClass
+            changed = true
+        end
+    end
+
+    if next(recentSightings) == nil then
+        StopCleanupTicker()
+    end
+
+    if changed then
+        RefreshSightingsUI(true)
+    end
+end
+
+local function OnEvent(_, event, arg1)
+    if event == "UPDATE_MOUSEOVER_UNIT" then
+        ScanUnit("mouseover")
+    elseif event == "PLAYER_TARGET_CHANGED" then
+        ScanUnit("target")
+    elseif event == "NAME_PLATE_UNIT_ADDED" then
+        ScanUnit(arg1)
+    elseif event == "UNIT_TARGET" then
+        if type(arg1) == "string" and not IsSecret(arg1) then
+            if string.match(arg1, "^party%d+$") or string.match(arg1, "^raid%d+$") then
+                ScanUnit(arg1 .. "target")
+            end
+        end
+    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+        pcall(HandleCombatLogEvent)
+    elseif event == "CHAT_MSG_COMBAT_HOSTILE_DEATH" then
+        HandleHostileDeathChat(arg1)
+    end
+end
+
+function Detector:HandleIncomingKill(victimName, killerName, killerClass, zone)
+    if type(victimName) ~= "string" or IsSecret(victimName) then
+        return
+    end
+    if type(killerName) ~= "string" or IsSecret(killerName) then
+        return
+    end
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local victimKey = NS.NameKey(victimName)
+    local normKiller = NS.NormalizeName(killerName)
+    local killerKey = normKiller and NS.NameKey(normKiller)
+    if not victimKey or not killerKey then
+        return
+    end
+
+    local entry = NS.DB:GetEntry(victimKey)
+    if not entry or entry.listType ~= NS.LIST_KOS then
+        return
+    end
+
+    local now = Now()
+    local cooldown = NS.KILL_COOLDOWN or 5
+    local lastAnnounced = lastKillAnnounced[victimKey]
+    if lastAnnounced and (now - lastAnnounced) < cooldown then
+        return
+    end
+
+    local validKillerClass = (type(killerClass) == "string" and not IsSecret(killerClass) and killerClass ~= "") and killerClass or nil
+    local sanitizedZone = SanitizeZone(zone)
+    local maxNames = NS.KILL_MAX_NAMES or 5
+    local bucket = pendingKills[victimKey]
+    local isNewBucket = false
+
+    if not bucket then
+        bucket = {
+            victimName = entry.name,
+            victimClass = entry.targetClass,
+            reason = entry.reason,
+            addedBy = entry.addedBy,
+            addedByClass = entry.addedByClass,
+            timestamp = time(),
+            zone = sanitizedZone,
+            killers = {},
+            killerKeys = {},
+        }
+        pendingKills[victimKey] = bucket
+        isNewBucket = true
+    end
+
+    bucket.zone = bucket.zone or sanitizedZone
+
+    if not bucket.killerKeys[killerKey] and #bucket.killers < maxNames then
+        bucket.killerKeys[killerKey] = true
+        table.insert(bucket.killers, {
+            name = normKiller,
+            classFile = validKillerClass,
+        })
+    end
+
+    if isNewBucket then
+        local window = NS.KILL_AGGREGATE_WINDOW or 1.2
+        if C_Timer and C_Timer.After then
+            C_Timer.After(window, function()
+                FlushKillBucket(victimKey)
+            end)
+        else
+            FlushKillBucket(victimKey)
+        end
+    end
+end
+
+function Detector:GetRecentSightings()
+    local now = Now()
+    local list = {}
+
+    for _, sighting in pairs(recentSightings) do
+        if sighting.expiresAt and sighting.expiresAt > now then
+            table.insert(list, sighting)
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.lastSeen ~= b.lastSeen then
+            return a.lastSeen > b.lastSeen
+        end
+        return (a.name or "") < (b.name or "")
+    end)
+
+    return list
+end
+
+function Detector:TriggerTestAlert()
+    local playerName, playerClass = NS.GetPlayerInfo()
+    local sampleEntry = {
+        key = "arthas menethil",
+        name = "Arthas Menethil",
+        listType = NS.LIST_KOS,
+        targetClass = "ROGUE",
+        reason = "Ganked guildies in Stranglethorn Vale",
+        addedBy = playerName or "Guildmaster",
+        addedByClass = playerClass or "PALADIN",
+    }
+
+    if NS.FireCallback then
+        NS.FireCallback("ALERT_TRIGGERED", sampleEntry, true)
+    end
+
+    if NS.Sightings and NS.Sightings.ShowAlert then
+        pcall(NS.Sightings.ShowAlert, NS.Sightings, sampleEntry, true)
+    end
+
+    local soundID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
+    PlayAlertSound(soundID)
+end
+
+function Detector:Init()
+    if initialized then
+        return
+    end
+    initialized = true
+
+    selfKillPattern = BuildSelfKillPattern()
+
+    eventFrame = CreateFrame("Frame")
+    eventFrame:SetScript("OnEvent", OnEvent)
+    eventFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
+    eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
+    eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+    eventFrame:RegisterEvent("UNIT_TARGET")
+    eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    eventFrame:RegisterEvent("CHAT_MSG_COMBAT_HOSTILE_DEATH")
+
+    if NS.RegisterCallback then
+        NS.RegisterCallback("LIST_UPDATED", OnListUpdated)
+    end
+end
