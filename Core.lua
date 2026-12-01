@@ -54,11 +54,21 @@ function NS.SafeRegisterEvent(frame, eventName)
     return ok == true
 end
 
+local function CapitalizeWord(word)
+    local firstByte = string.byte(word, 1)
+    if not firstByte or firstByte >= 128 then
+        return word
+    end
+    local firstChar = string.upper(string.sub(word, 1, 1))
+    local rest = string.sub(word, 2):gsub("[A-Z]", string.lower)
+    return firstChar .. rest
+end
+
 -- Normalize character name:
 -- - strips -Realm suffix
 -- - trims leading/trailing whitespace
 -- - collapses repeated spaces to a single space
--- - preserves original casing (supports "Firstname Lastname")
+-- - capitalizes the first letter of each name part (supports "Firstname Lastname")
 function NS.NormalizeName(rawName)
     if rawName == nil or IsSecretValue(rawName) or type(rawName) ~= "string" then
         return nil
@@ -70,6 +80,7 @@ function NS.NormalizeName(rawName)
     if name == "" then
         return nil
     end
+    name = name:gsub("%S+", CapitalizeWord)
     return name
 end
 
@@ -82,16 +93,52 @@ function NS.NameKey(rawName)
     return string.lower(normalized)
 end
 
--- Safely read and normalize a unit's name
+-- Safely read and normalize a unit's full name (supports WoW Forever "Firstname Lastname")
 function NS.GetUnitNameNormalized(unit)
-    if not unit or not UnitExists or not UnitExists(unit) then
+    if not unit or type(unit) ~= "string" then
         return nil
     end
-    local ok, rawName = pcall(UnitName, unit)
-    if not ok or not rawName or IsSecretValue(rawName) then
+    if type(UnitExists) ~= "function" then
         return nil
     end
-    return NS.NormalizeName(rawName)
+    local okExists, exists = pcall(UnitExists, unit)
+    if not okExists or IsSecretValue(exists) or not exists then
+        return nil
+    end
+
+    -- Prefer GetUnitName(unit, false): on WoW Forever 16001 it returns the complete
+    -- "Firstname Lastname" single string, whereas UnitName(unit) splits first/last
+    -- across multiple return values.
+    if type(GetUnitName) == "function" then
+        local okFull, fullName = pcall(GetUnitName, unit, false)
+        if okFull and type(fullName) == "string" and not IsSecretValue(fullName) then
+            local norm = NS.NormalizeName(fullName)
+            if norm then
+                return norm
+            end
+        end
+    end
+
+    if type(UnitName) == "function" then
+        local ok, first, second = pcall(UnitName, unit)
+        if ok and type(first) == "string" and not IsSecretValue(first) then
+            if type(second) == "string" and not IsSecretValue(second) and second ~= "" then
+                local okRealm, realm = false, nil
+                if type(GetRealmName) == "function" then
+                    okRealm, realm = pcall(GetRealmName)
+                end
+                if not (okRealm and type(realm) == "string" and second == realm) then
+                    local combined = NS.NormalizeName(first .. " " .. second)
+                    if combined then
+                        return combined
+                    end
+                end
+            end
+            return NS.NormalizeName(first)
+        end
+    end
+
+    return nil
 end
 
 -- Return current player's normalized name and class file token

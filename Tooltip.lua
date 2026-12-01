@@ -82,15 +82,20 @@ local function OnTooltipUnit(tooltip, isLegacy)
     end
 
     local normName = nil
-    if type(UnitName) == "function" then
-        local okName, unitName = pcall(UnitName, unit)
-        if okName and type(unitName) == "string" and not IsSecret(unitName) then
-            normName = NS.NormalizeName(unitName)
-        end
-    elseif NS.GetUnitNameNormalized then
+    if NS.GetUnitNameNormalized then
         local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
         if okNorm and type(value) == "string" and not IsSecret(value) then
             normName = value
+        end
+    elseif type(GetUnitName) == "function" then
+        local okFull, fullName = pcall(GetUnitName, unit, false)
+        if okFull and type(fullName) == "string" and not IsSecret(fullName) then
+            normName = NS.NormalizeName(fullName)
+        end
+    elseif type(UnitName) == "function" then
+        local okName, unitName = pcall(UnitName, unit)
+        if okName and type(unitName) == "string" and not IsSecret(unitName) then
+            normName = NS.NormalizeName(unitName)
         end
     end
     if not normName and type(rawName) == "string" and not IsSecret(rawName) then

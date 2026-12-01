@@ -524,15 +524,20 @@ local function ResolveUnitEntry(unit)
     end
 
     local normName = nil
-    if type(UnitName) == "function" then
-        local okName, rawName = pcall(UnitName, unit)
-        if okName and type(rawName) == "string" and not IsSecret(rawName) then
-            normName = NS.NormalizeName(rawName)
-        end
-    elseif NS.GetUnitNameNormalized then
+    if NS.GetUnitNameNormalized then
         local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
         if okNorm and type(value) == "string" and not IsSecret(value) then
             normName = value
+        end
+    elseif type(GetUnitName) == "function" then
+        local okFull, fullName = pcall(GetUnitName, unit, false)
+        if okFull and type(fullName) == "string" and not IsSecret(fullName) then
+            normName = NS.NormalizeName(fullName)
+        end
+    elseif type(UnitName) == "function" then
+        local okName, rawName = pcall(UnitName, unit)
+        if okName and type(rawName) == "string" and not IsSecret(rawName) then
+            normName = NS.NormalizeName(rawName)
         end
     end
     if not normName then
