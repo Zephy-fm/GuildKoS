@@ -48,5 +48,5 @@ Install **Guild Kill On Sight List (GuildKoS)** directly from CurseForge or the 
 ## Guild Sync
 
 - All synchronization, kill broadcasts, and kill history sync run exclusively over hidden WoW guild addon messages (`C_ChatInfo.SendAddonMessage` with prefix `GKOS1` on the `"GUILD"` channel) — GuildKoS never posts to visible guild chat.
-- Sync automatically runs shortly after entering the world, uses jittered offers (`SR`/`SO`) to prevent guild-wide sync storms, throttles outbound messages, and retains deleted tombstones for 30 days so removed entries stay removed.
+- Sync automatically runs shortly after entering the world (two-way catch-up: if a newly logged-in guildmate advertises newer timestamps or entries, behind guildmates automatically request and pull those updates too), uses jittered offers (`SR`/`SO`) to prevent guild-wide sync storms, throttles outbound messages, and retains deleted tombstones for 30 days so removed entries stay removed.
 - You can manually trigger a refresh anytime via **Settings → Force Guild Sync**.

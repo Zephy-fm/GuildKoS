@@ -7,6 +7,7 @@ local MAX_ZONE_LEN = 32
 local SEND_INTERVAL = 0.15
 local SYNC_REQUEST_COOLDOWN = 10
 local SYNC_FORCE_COOLDOWN = 3
+local AUTO_CATCHUP_COOLDOWN = 15
 
 local UNESCAPE_MAP = {
     ["\\"] = "\\",
@@ -28,6 +29,9 @@ local lastSyncRequestAt = 0
 
 local pendingOfferToken = 0
 local pendingOfferMeta = nil
+local pendingCatchupToken = 0
+local pendingCatchupTarget = nil
+local lastAutoCatchupAt = 0
 
 local function IsMessagingLockedDown()
     if C_ChatInfo and type(C_ChatInfo.InChatMessagingLockdown) == "function" then
@@ -451,10 +455,79 @@ local function QueueSyncEntries(peerMaxTs, peerCountRemote)
     end
 end
 
+local function ScheduleCatchupSync(targetMaxTs, targetCount, minDelay)
+    local now = GetTime and GetTime() or time()
+    if lastAutoCatchupAt > 0 and (now - lastAutoCatchupAt) < AUTO_CATCHUP_COOLDOWN then
+        return
+    end
+
+    if pendingCatchupTarget then
+        if targetMaxTs > pendingCatchupTarget.maxTs then
+            pendingCatchupTarget.maxTs = targetMaxTs
+        end
+        if targetCount > pendingCatchupTarget.count then
+            pendingCatchupTarget.count = targetCount
+        end
+        return
+    end
+
+    pendingCatchupToken = pendingCatchupToken + 1
+    local myToken = pendingCatchupToken
+    pendingCatchupTarget = {
+        maxTs = targetMaxTs,
+        count = targetCount,
+    }
+
+    local baseDelay = minDelay or 1.5
+    local delay = baseDelay + math.random() * 2.0
+    local function ExecuteCatchup()
+        if myToken ~= pendingCatchupToken or not pendingCatchupTarget then
+            return
+        end
+        local target = pendingCatchupTarget
+        pendingCatchupTarget = nil
+
+        local curMaxTs, curCount = NS.DB:GetSyncMeta()
+        if curMaxTs >= target.maxTs and curCount >= target.count then
+            return
+        end
+
+        local fireNow = GetTime and GetTime() or time()
+        if lastAutoCatchupAt > 0 and (fireNow - lastAutoCatchupAt) < AUTO_CATCHUP_COOLDOWN then
+            return
+        end
+
+        if NS.Comm:RequestSync(false) then
+            lastAutoCatchupAt = fireNow
+        end
+    end
+
+    if C_Timer and C_Timer.After then
+        C_Timer.After(delay, ExecuteCatchup)
+    else
+        ExecuteCatchup()
+    end
+end
+
 local function HandleSyncRequest(fields)
     local peerMaxTs = tonumber(fields[2]) or 0
     local peerCountRemote = tonumber(fields[3]) or 0
     local ourMaxTs, ourCount = NS.DB:GetSyncMeta()
+
+    -- If we were waiting to ask a newer peer for catch-up, and another behind
+    -- guildmate just sent an SR at or below our baseline, their reply on GUILD
+    -- will cover us too — suppress our redundant SR.
+    if pendingCatchupTarget and peerMaxTs <= ourMaxTs and peerCountRemote <= ourCount then
+        pendingCatchupToken = pendingCatchupToken + 1
+        pendingCatchupTarget = nil
+    end
+
+    -- Two-way catch-up: if this peer advertises newer or additional data,
+    -- schedule a jittered SR so they broadcast what we are missing.
+    local peerIsAhead = (peerMaxTs > ourMaxTs) or (peerCountRemote > ourCount)
+    if peerIsAhead then
+        ScheduleCatchupSync(peerMaxTs, peerCountRemote)
+    end
 
     if ourCount == 0 then
         return
@@ -516,6 +589,13 @@ local function HandleSyncOffer(fields)
             pendingOfferToken = pendingOfferToken + 1
             pendingOfferMeta = nil
         end
+    end
+
+    -- If another guildmate advertises newer/more data in an SO, wait slightly longer
+    -- so any in-flight broadcast stream can finish before deciding whether to request catch-up
+    local ourMaxTs, ourCount = NS.DB:GetSyncMeta()
+    if offerMaxTs > ourMaxTs or offerCount > ourCount then
+        ScheduleCatchupSync(offerMaxTs, offerCount, 4.5)
     end
 
     lastSyncTime = time()
