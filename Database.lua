@@ -147,6 +147,22 @@ function NS.DB:GetGuildDB()
     return gdb
 end
 
+local function EnsureEntryFaction(entry)
+    if type(entry) ~= "table" or entry.deleted then
+        return entry
+    end
+    local norm = NS.NormalizeFaction and NS.NormalizeFaction(entry.targetFaction) or nil
+    if norm then
+        entry.targetFaction = norm
+    elseif entry.listType == NS.LIST_KOS and NS.GetEnemyFaction then
+        local enemy = NS.GetEnemyFaction()
+        if enemy then
+            entry.targetFaction = enemy
+        end
+    end
+    return entry
+end
+
 function NS.DB:GetEntry(nameOrKey)
     local key = NS.NameKey(nameOrKey)
     if not key then
@@ -158,7 +174,7 @@ function NS.DB:GetEntry(nameOrKey)
     end
     local entry = gdb.entries[key]
     if entry and not entry.deleted then
-        return entry
+        return EnsureEntryFaction(entry)
     end
     return nil
 end
@@ -193,6 +209,7 @@ function NS.DB:GetAllEntries(listType)
     for _, entry in pairs(gdb.entries) do
         if entry and not entry.deleted then
             if not listType or entry.listType == listType then
+                EnsureEntryFaction(entry)
                 results[#results + 1] = entry
             end
         end
@@ -288,6 +305,18 @@ function NS.DB:UpsertEntry(data, fromSync)
     local now = time()
     local existing = gdb.entries[key]
 
+    local targetFaction
+    if not fromSync and existing and not existing.deleted and data.targetFaction ~= nil then
+        targetFaction = NS.NormalizeFaction and NS.NormalizeFaction(data.targetFaction) or nil
+    else
+        targetFaction = (NS.NormalizeFaction and NS.NormalizeFaction(data.targetFaction))
+            or (existing and not existing.deleted and NS.NormalizeFaction and NS.NormalizeFaction(existing.targetFaction))
+            or nil
+    end
+    if listType == NS.LIST_KOS and not targetFaction and NS.GetEnemyFaction then
+        targetFaction = NS.GetEnemyFaction()
+    end
+
     if fromSync then
         local incomingUpdatedAt = tonumber(data.updatedAt) or tonumber(data.addedAt) or now
         local actor = NS.NormalizeName(data.updatedBy) or NS.NormalizeName(data.addedBy)
@@ -333,6 +362,7 @@ function NS.DB:UpsertEntry(data, fromSync)
             updatedAt = incomingUpdatedAt,
             updatedBy = updatedBy,
             targetClass = targetClass,
+            targetFaction = targetFaction,
             deleted = false,
             killHistory = preserveKills and existing.killHistory or nil,
             killCount = preserveKills and existing.killCount or nil,
@@ -366,6 +396,7 @@ function NS.DB:UpsertEntry(data, fromSync)
             targetClass = (data.targetClass and data.targetClass ~= "" and data.targetClass)
                 or existing.targetClass
                 or nil,
+            targetFaction = targetFaction,
             deleted = false,
             killHistory = existing.killHistory,
             killCount = existing.killCount,
@@ -390,6 +421,7 @@ function NS.DB:UpsertEntry(data, fromSync)
             targetClass = (data.targetClass and data.targetClass ~= "" and data.targetClass)
                 or (existing and existing.targetClass)
                 or nil,
+            targetFaction = targetFaction,
             deleted = false,
         }
     end
@@ -498,6 +530,23 @@ function NS.DB:UpdateTargetClass(nameOrKey, classFile)
         return false
     end
     entry.targetClass = classFile
+    NS.FireCallback("LIST_UPDATED")
+    return true
+end
+
+function NS.DB:UpdateTargetFaction(nameOrKey, rawFaction)
+    local faction = NS.NormalizeFaction and NS.NormalizeFaction(rawFaction) or nil
+    if not faction then
+        return false
+    end
+    local entry = self:GetEntry(nameOrKey)
+    if not entry then
+        return false
+    end
+    if entry.targetFaction and entry.targetFaction ~= "" then
+        return false
+    end
+    entry.targetFaction = faction
     NS.FireCallback("LIST_UPDATED")
     return true
 end

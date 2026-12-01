@@ -35,9 +35,9 @@ local function SafeUnitClass(unit)
     return classFile
 end
 
-local function OpenPopup(listType, name, classFile)
+local function OpenPopup(listType, name, classFile, faction)
     if NS.Popup and NS.Popup.OpenAdd then
-        NS.Popup:OpenAdd(listType, name, classFile)
+        NS.Popup:OpenAdd(listType, name, classFile, faction)
     else
         NS.Print("Popup UI is not available.")
     end
@@ -55,7 +55,8 @@ local function HandleAdd(arg)
             NS.Print("Please provide a valid player name: /gkos add <Firstname Lastname>")
             return
         end
-        OpenPopup(NS.LIST_KOS, name, nil)
+        local enemyFaction = NS.GetEnemyFaction and NS.GetEnemyFaction() or nil
+        OpenPopup(NS.LIST_KOS, name, nil, enemyFaction)
         return
     end
 
@@ -80,7 +81,10 @@ local function HandleAdd(arg)
         return
     end
     local targetClass = SafeUnitClass("target")
-    OpenPopup(NS.LIST_KOS, targetName, targetClass)
+    local targetFaction = (NS.GetUnitFaction and NS.GetUnitFaction("target"))
+        or (NS.GetEnemyFaction and NS.GetEnemyFaction())
+        or nil
+    OpenPopup(NS.LIST_KOS, targetName, targetClass, targetFaction)
 end
 
 local function HandleWatch(arg)
@@ -95,7 +99,7 @@ local function HandleWatch(arg)
             NS.Print("Please provide a valid player name: /gkos watch <Firstname Lastname>")
             return
         end
-        OpenPopup(NS.LIST_WATCH, name, nil)
+        OpenPopup(NS.LIST_WATCH, name, nil, nil)
         return
     end
 
@@ -115,7 +119,8 @@ local function HandleWatch(arg)
         return
     end
     local targetClass = SafeUnitClass("target")
-    OpenPopup(NS.LIST_WATCH, targetName, targetClass)
+    local targetFaction = NS.GetUnitFaction and NS.GetUnitFaction("target") or nil
+    OpenPopup(NS.LIST_WATCH, targetName, targetClass, targetFaction)
 end
 
 local function HandleReset()

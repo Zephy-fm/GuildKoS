@@ -119,6 +119,13 @@ local function OnTooltipUnit(tooltip, isLegacy)
         end
     end
 
+    if NS.GetUnitFaction and NS.DB.UpdateTargetFaction then
+        local okFaction, unitFaction = pcall(NS.GetUnitFaction, unit)
+        if okFaction and type(unitFaction) == "string" and not IsSecret(unitFaction) and unitFaction ~= "" then
+            NS.DB:UpdateTargetFaction(entry.key, unitFaction)
+        end
+    end
+
     if isLegacy then
         renderedTooltips[tooltip] = true
     end

@@ -207,6 +207,63 @@ local function FormatTargetName(name, classFile, listType)
     return "|cffffcc44" .. (name or "Unknown") .. "|r"
 end
 
+local function NormalizeFactionSafe(raw)
+    if NS.NormalizeFaction then
+        return NS.NormalizeFaction(raw)
+    end
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local lower = string.lower(raw)
+    if lower == "alliance" then
+        return "Alliance"
+    elseif lower == "horde" then
+        return "Horde"
+    end
+    return nil
+end
+
+local function ResolveEntryFaction(entry)
+    if not entry then
+        return nil
+    end
+    local faction = NormalizeFactionSafe(entry.targetFaction)
+    if not faction and entry.listType == NS.LIST_KOS and NS.GetEnemyFaction then
+        faction = NormalizeFactionSafe(NS.GetEnemyFaction())
+    end
+    return faction
+end
+
+local function GetFactionIconSafe(faction)
+    if not faction then
+        return nil
+    end
+    if NS.GetFactionIcon then
+        return NS.GetFactionIcon(faction)
+    end
+    if faction == "Alliance" then
+        return "Interface\\Icons\\INV_BannerPVP_02", 0.08, 0.92, 0.08, 0.92
+    elseif faction == "Horde" then
+        return "Interface\\Icons\\INV_BannerPVP_01", 0.08, 0.92, 0.08, 0.92
+    end
+    return nil
+end
+
+local function FormatFactionColoredSafe(faction)
+    if not faction then
+        return nil
+    end
+    if NS.FormatFactionColored then
+        return NS.FormatFactionColored(faction)
+    end
+    if faction == "Alliance" then
+        return "|cff3b82f6Alliance|r"
+    elseif faction == "Horde" then
+        return "|cffff4040Horde|r"
+    end
+    return nil
+end
+
 local function GetEntryKillHistory(entry)
     if not entry then
         return {}, 0
@@ -385,28 +442,28 @@ end
 local function GetValidTargetPrefill(listType)
     local okExists, exists = SafeCall(UnitExists, "target")
     if not okExists or IsSecret(exists) or not exists then
-        return nil, nil
+        return nil, nil, nil
     end
     local okPlayer, isPlayer = SafeCall(UnitIsPlayer, "target")
     if not okPlayer or IsSecret(isPlayer) or not isPlayer then
-        return nil, nil
+        return nil, nil, nil
     end
     local okSelf, isSelf = SafeCall(UnitIsUnit, "target", "player")
     if okSelf and not IsSecret(isSelf) and isSelf then
-        return nil, nil
+        return nil, nil, nil
     end
 
     if listType == NS.LIST_KOS then
         local okFriend, isFriend = SafeCall(UnitIsFriend, "player", "target")
         if okFriend and not IsSecret(isFriend) and isFriend then
-            return nil, nil
+            return nil, nil, nil
         end
         local okMyFac, myFaction = SafeCall(UnitFactionGroup, "player")
-        local okTgtFac, targetFaction = SafeCall(UnitFactionGroup, "target")
-        if okMyFac and okTgtFac and not IsSecret(myFaction) and not IsSecret(targetFaction)
-            and myFaction and targetFaction and myFaction == targetFaction
+        local okTgtFac, targetFactionCheck = SafeCall(UnitFactionGroup, "target")
+        if okMyFac and okTgtFac and not IsSecret(myFaction) and not IsSecret(targetFactionCheck)
+            and myFaction and targetFactionCheck and myFaction == targetFactionCheck
         then
-            return nil, nil
+            return nil, nil, nil
         end
     end
 
@@ -423,7 +480,7 @@ local function GetValidTargetPrefill(listType)
         end
     end
     if not targetName or targetName == "" then
-        return nil, nil
+        return nil, nil, nil
     end
 
     local targetClass = nil
@@ -432,7 +489,20 @@ local function GetValidTargetPrefill(listType)
         targetClass = classFile
     end
 
-    return targetName, targetClass
+    local targetFaction = nil
+    if NS.GetUnitFaction then
+        local okFac, fac = SafeCall(NS.GetUnitFaction, "target")
+        if okFac and not IsSecret(fac) then
+            targetFaction = NormalizeFactionSafe(fac)
+        end
+    elseif type(UnitFactionGroup) == "function" then
+        local okFac, fac = SafeCall(UnitFactionGroup, "target")
+        if okFac and not IsSecret(fac) then
+            targetFaction = NormalizeFactionSafe(fac)
+        end
+    end
+
+    return targetName, targetClass, targetFaction
 end
 
 local function RegisterConfirmDeleteDialog()
@@ -943,6 +1013,12 @@ local function ShowEntryTooltip(row)
     GameTooltip:AddLine(reasonText, 1, 1, 1, true)
     GameTooltip:AddLine(" ")
 
+    local faction = ResolveEntryFaction(entry)
+    if faction then
+        local factionColored = FormatFactionColoredSafe(faction) or faction
+        GameTooltip:AddLine("Faction: " .. factionColored, 0.78, 0.78, 0.78)
+    end
+
     local adder = NS.ColorByClass and NS.ColorByClass(entry.addedBy or "Unknown", entry.addedByClass) or (entry.addedBy or "Unknown")
     local addedAgo = (NS.FormatRelativeTime and entry.addedAt) and NS.FormatRelativeTime(entry.addedAt) or ""
     if addedAgo ~= "" then
@@ -1007,11 +1083,12 @@ local function AcquireRow(parent, index)
     expandText:Hide()
     row.expandText = expandText
 
-    -- Colored status dot
+    -- Faction banner icon (14x14) or fallback status dot (8x8)
     local dot = row:CreateTexture(nil, "ARTWORK")
-    dot:SetSize(8, 8)
-    dot:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -10)
+    dot:SetSize(14, 14)
+    dot:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -7)
     row.dot = dot
+    row.factionIcon = dot
 
     -- Action buttons on the right (shown only when CanEditEntry is true)
     local removeBtn = SafeCreateFrame("Button", nil, row, "UIPanelButtonTemplate")
@@ -1050,7 +1127,7 @@ local function AcquireRow(parent, index)
 
     -- Target name (top-left, clipped cleanly before timestamp)
     local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    nameText:SetPoint("TOPLEFT", dot, "TOPRIGHT", 7, 3)
+    nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 30, -7)
     nameText:SetPoint("RIGHT", timeText, "LEFT", -6, 0)
     nameText:SetJustifyH("LEFT")
     nameText:SetWordWrap(false)
@@ -1058,7 +1135,7 @@ local function AcquireRow(parent, index)
 
     -- Reason + (addedBy) on second line
     local reasonText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    reasonText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 25, 8)
+    reasonText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 30, 8)
     reasonText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -122, 8)
     reasonText:SetJustifyH("LEFT")
     reasonText:SetWordWrap(false)
@@ -1361,6 +1438,7 @@ RefreshListView = function()
             ApplyBackdrop(row, ROW_BACKDROP, 0.08, 0.09, 0.13, 0.88, borderR, borderG, borderB, borderA)
         end
 
+        local iconX = isKosRow and 29 or 10
         row.dot:ClearAllPoints()
         if isKosRow then
             row.expandText:SetText(isExpanded and "[-]" or "[+]")
@@ -1370,16 +1448,36 @@ RefreshListView = function()
                 row.expandText:SetTextColor(0.86, 0.72, 0.26)
             end
             row.expandText:Show()
-            row.dot:SetPoint("TOPLEFT", row, "TOPLEFT", 28, -10)
         else
             row.expandText:Hide()
-            row.dot:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -10)
         end
 
-        if entry.listType == NS.LIST_KOS then
-            row.dot:SetColorTexture(0.92, 0.22, 0.22, 1.0)
+        local faction = ResolveEntryFaction(entry)
+        local tex, left, right, top, bottom = GetFactionIconSafe(faction)
+        if tex then
+            row.dot:SetSize(14, 14)
+            row.dot:SetPoint("TOPLEFT", row, "TOPLEFT", iconX, -7)
+            row.dot:SetTexture(tex)
+            if row.dot.SetTexCoord then
+                row.dot:SetTexCoord(left or 0.08, right or 0.92, top or 0.08, bottom or 0.92)
+            end
+            if row.dot.SetVertexColor then
+                row.dot:SetVertexColor(1, 1, 1, 1)
+            end
         else
-            row.dot:SetColorTexture(0.88, 0.68, 0.10, 1.0)
+            row.dot:SetSize(8, 8)
+            row.dot:SetPoint("TOPLEFT", row, "TOPLEFT", iconX + 3, -10)
+            if entry.listType == NS.LIST_KOS then
+                row.dot:SetColorTexture(0.92, 0.22, 0.22, 1.0)
+            else
+                row.dot:SetColorTexture(0.88, 0.68, 0.10, 1.0)
+            end
+            if row.dot.SetTexCoord then
+                row.dot:SetTexCoord(0, 1, 0, 1)
+            end
+            if row.dot.SetVertexColor then
+                row.dot:SetVertexColor(1, 1, 1, 1)
+            end
         end
 
         local canEdit = (NS.CanEditEntry and NS.CanEditEntry(entry)) and true or false
@@ -1387,9 +1485,13 @@ RefreshListView = function()
         row.removeBtn:SetShown(canEdit)
 
         local rightPad = canEdit and -122 or -12
-        local leftPad = isKosRow and 28 or 25
+        local nameLeft = iconX + 20
+        local leftPad = isKosRow and 29 or 30
         row.timeText:ClearAllPoints()
         row.timeText:SetPoint("TOPRIGHT", row, "TOPRIGHT", rightPad, -9)
+        row.nameText:ClearAllPoints()
+        row.nameText:SetPoint("TOPLEFT", row, "TOPLEFT", nameLeft, -7)
+        row.nameText:SetPoint("RIGHT", row.timeText, "LEFT", -6, 0)
         row.reasonText:ClearAllPoints()
         row.reasonText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", leftPad, 8)
         row.reasonText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", rightPad, 8)
@@ -2102,9 +2204,9 @@ local function BuildListView(contentArea)
     addBtn:SetScript("OnClick", function()
         CloseActiveDropdown()
         local listType = (activeTab == "watch") and NS.LIST_WATCH or NS.LIST_KOS
-        local prefillName, prefillClass = GetValidTargetPrefill(listType)
+        local prefillName, prefillClass, prefillFaction = GetValidTargetPrefill(listType)
         if NS.Popup and NS.Popup.OpenAdd then
-            NS.Popup:OpenAdd(listType, prefillName, prefillClass)
+            NS.Popup:OpenAdd(listType, prefillName, prefillClass, prefillFaction)
         end
     end)
     mainFrame.addBtn = addBtn

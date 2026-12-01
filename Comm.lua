@@ -192,9 +192,24 @@ local function BuildUpsertPayload(entry)
         EscapeField(entry.targetClass),
     }, "\t") .. "\t"
 
-    local remaining = MAX_PAYLOAD_BYTES - #prefix
-    if remaining <= 0 then
-        return nil
+    local faction = NS.NormalizeFaction and NS.NormalizeFaction(entry.targetFaction) or nil
+    if not faction and entry.listType == NS.LIST_KOS and NS.GetEnemyFaction then
+        faction = NS.GetEnemyFaction()
+    end
+    local factionSuffix = ""
+    if faction == "Alliance" then
+        factionSuffix = "\tA"
+    elseif faction == "Horde" then
+        factionSuffix = "\tH"
+    end
+
+    local remaining = MAX_PAYLOAD_BYTES - #prefix - #factionSuffix
+    if remaining < 0 then
+        factionSuffix = ""
+        remaining = MAX_PAYLOAD_BYTES - #prefix
+        if remaining < 0 then
+            return nil
+        end
     end
 
     local rawReason = tostring(entry.reason or "")
@@ -215,7 +230,7 @@ local function BuildUpsertPayload(entry)
         end
     end
 
-    return prefix .. escapedReason
+    return prefix .. escapedReason .. factionSuffix
 end
 
 local function BuildDeletePayload(nameKey, deletedAt, deletedBy)
@@ -630,6 +645,7 @@ local function HandleAddonMessage(prefix, message, channel, sender)
     local msgType = fields[1]
 
     if msgType == "U" then
+        local targetFaction = NS.NormalizeFaction and NS.NormalizeFaction(fields[11]) or nil
         NS.DB:UpsertEntry({
             name = fields[2],
             listType = fields[3],
@@ -640,6 +656,7 @@ local function HandleAddonMessage(prefix, message, channel, sender)
             updatedBy = fields[8],
             targetClass = fields[9],
             reason = fields[10] or "",
+            targetFaction = targetFaction,
         }, true)
         lastSyncTime = time()
         NS.FireCallback("SYNC_STATUS_UPDATED")

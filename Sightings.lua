@@ -137,6 +137,103 @@ local function FormatAlertTargetName(name, classFile)
     return "|cffffffff" .. (name or "Unknown") .. "|r"
 end
 
+local function NormalizeFactionSafe(raw)
+    if NS.NormalizeFaction then
+        return NS.NormalizeFaction(raw)
+    end
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local lower = string.lower(raw)
+    if lower == "alliance" then
+        return "Alliance"
+    elseif lower == "horde" then
+        return "Horde"
+    end
+    return nil
+end
+
+local function ResolveSightingFaction(sighting)
+    if not sighting then
+        return nil
+    end
+    local faction = NormalizeFactionSafe(sighting.targetFaction)
+    if not faction and sighting.listType ~= NS.LIST_WATCH and NS.GetEnemyFaction then
+        faction = NormalizeFactionSafe(NS.GetEnemyFaction())
+    end
+    return faction
+end
+
+local function GetFactionIconSafe(faction)
+    if not faction then
+        return nil
+    end
+    if NS.GetFactionIcon then
+        return NS.GetFactionIcon(faction)
+    end
+    if faction == "Alliance" then
+        return "Interface\\Icons\\INV_BannerPVP_02", 0.08, 0.92, 0.08, 0.92
+    elseif faction == "Horde" then
+        return "Interface\\Icons\\INV_BannerPVP_01", 0.08, 0.92, 0.08, 0.92
+    end
+    return nil
+end
+
+local function FormatFactionColoredSafe(faction)
+    if not faction then
+        return nil
+    end
+    if NS.FormatFactionColored then
+        return NS.FormatFactionColored(faction)
+    end
+    if faction == "Alliance" then
+        return "|cff3b82f6Alliance|r"
+    elseif faction == "Horde" then
+        return "|cffff4040Horde|r"
+    end
+    return nil
+end
+
+-- Pure Texture property updates (SetTexture/SetTexCoord/SetVertexColor/SetColorTexture/SetAlpha):
+-- 100% safe during combat lockdown with zero layout/geometry thrash on secure row buttons.
+local function ApplyRowFactionVisual(row, faction, isWatch, expiredInCombat)
+    if not row then
+        return
+    end
+    local tex, left, right, top, bottom = GetFactionIconSafe(faction)
+    if tex and row.factionIcon then
+        row.factionIcon:SetTexture(tex)
+        if row.factionIcon.SetTexCoord then
+            row.factionIcon:SetTexCoord(left or 0.08, right or 0.92, top or 0.08, bottom or 0.92)
+        end
+        if row.factionIcon.SetVertexColor then
+            if expiredInCombat then
+                row.factionIcon:SetVertexColor(0.55, 0.55, 0.55, 1.0)
+            else
+                row.factionIcon:SetVertexColor(1.0, 1.0, 1.0, 1.0)
+            end
+        end
+        row.factionIcon:SetAlpha(expiredInCombat and 0.65 or 1.0)
+        if row.fallbackDot then
+            row.fallbackDot:SetAlpha(0)
+        end
+    else
+        if row.factionIcon then
+            row.factionIcon:SetAlpha(0)
+        end
+        if row.fallbackDot then
+            if expiredInCombat then
+                row.fallbackDot:SetColorTexture(0.45, 0.45, 0.45, 0.7)
+            elseif isWatch then
+                row.fallbackDot:SetColorTexture(0.95, 0.76, 0.12, 1.0)
+            else
+                row.fallbackDot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
+            end
+            row.fallbackDot:SetAlpha(1.0)
+        end
+    end
+end
+
 local function GetRemainingSeconds(sighting)
     local now = (type(GetTime) == "function" and GetTime()) or 0
     local remaining = (sighting and sighting.expiresAt or 0) - now
@@ -186,16 +283,23 @@ local function UpdateRowDisplay(row, sighting, expiredInCombat)
         row.nameText:SetText("")
         row.reasonText:SetText("")
         row.timerText:SetText("")
+        if row.factionIcon then
+            row.factionIcon:SetAlpha(0)
+        end
+        if row.fallbackDot then
+            row.fallbackDot:SetAlpha(0)
+        end
         return
     end
 
     local isWatch = sighting.listType == NS.LIST_WATCH
+    local faction = ResolveSightingFaction(sighting)
 
     if expiredInCombat then
         row.nameText:SetText("|cff888888" .. (sighting.name or "") .. "|r")
         row.reasonText:SetText("|cff666666Expired (clears after combat)|r")
         row.timerText:SetText("|cff666666--|r")
-        row.dot:SetColorTexture(0.45, 0.45, 0.45, 0.7)
+        ApplyRowFactionVisual(row, faction, isWatch, true)
         SetFrameBackdropColors(row, 0.10, 0.10, 0.10, 0.78, 0.40, 0.40, 0.40, 0.65)
         return
     end
@@ -221,15 +325,15 @@ local function UpdateRowDisplay(row, sighting, expiredInCombat)
     end
     row.timerText:SetText(string.format("%ds", remaining))
 
+    ApplyRowFactionVisual(row, faction, isWatch, false)
+
     if isWatch then
         SetFrameBackdropColors(row, 0.16, 0.13, 0.04, 0.88, 0.78, 0.60, 0.12, 0.80)
-        row.dot:SetColorTexture(0.95, 0.76, 0.12, 1.0)
         if row.highlight then
             row.highlight:SetColorTexture(0.95, 0.76, 0.12, 0.18)
         end
     else
         SetFrameBackdropColors(row, 0.14, 0.05, 0.06, 0.85, 0.55, 0.18, 0.18, 0.70)
-        row.dot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
         if row.highlight then
             row.highlight:SetColorTexture(0.95, 0.25, 0.25, 0.18)
         end
@@ -287,6 +391,11 @@ local function ShowRowTooltip(row)
     )
     local reason = (s.reason and s.reason ~= "") and s.reason or "No reason given"
     GameTooltip:AddLine(reason, 1, 1, 1, true)
+    local faction = ResolveSightingFaction(s)
+    if faction then
+        local factionColored = FormatFactionColoredSafe(faction) or faction
+        GameTooltip:AddLine("Faction: " .. factionColored, 0.78, 0.78, 0.78)
+    end
     if s.addedBy and s.addedBy ~= "" then
         local adder = NS.ColorByClass and NS.ColorByClass(s.addedBy, s.addedByClass) or s.addedBy
         GameTooltip:AddLine("Added by " .. adder, 0.78, 0.78, 0.78)
@@ -316,11 +425,19 @@ local function CreateSightingRow(parent, index)
     highlight:SetColorTexture(0.95, 0.25, 0.25, 0.18)
     row.highlight = highlight
 
-    local dot = row:CreateTexture(nil, "ARTWORK")
-    dot:SetSize(7, 7)
-    dot:SetPoint("TOPLEFT", row, "TOPLEFT", 7, -7)
-    dot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
-    row.dot = dot
+    local factionIcon = row:CreateTexture(nil, "ARTWORK")
+    factionIcon:SetSize(14, 14)
+    factionIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 6, -4)
+    factionIcon:SetAlpha(0)
+    row.factionIcon = factionIcon
+
+    local fallbackDot = row:CreateTexture(nil, "ARTWORK")
+    fallbackDot:SetSize(7, 7)
+    fallbackDot:SetPoint("CENTER", factionIcon, "CENTER", 0, 0)
+    fallbackDot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
+    fallbackDot:SetAlpha(0)
+    row.fallbackDot = fallbackDot
+    row.dot = fallbackDot
 
     local timerText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     timerText:SetPoint("TOPRIGHT", row, "TOPRIGHT", -7, -4)
@@ -329,7 +446,7 @@ local function CreateSightingRow(parent, index)
     row.timerText = timerText
 
     local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    nameText:SetPoint("TOPLEFT", dot, "TOPRIGHT", 6, 3)
+    nameText:SetPoint("TOPLEFT", factionIcon, "TOPRIGHT", 5, 0)
     nameText:SetPoint("RIGHT", timerText, "LEFT", -4, 0)
     nameText:SetJustifyH("LEFT")
     nameText:SetWordWrap(false)

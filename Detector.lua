@@ -279,7 +279,7 @@ local function FlushKillBucket(victimKey)
     PrintChatLine(line2)
 end
 
-local function HandleDetectedEntry(entry, classFile, isSameFaction)
+local function HandleDetectedEntry(entry, classFile, isSameFaction, unitFaction)
     if not IsOpenWorld() then
         return
     end
@@ -292,7 +292,13 @@ local function HandleDetectedEntry(entry, classFile, isSameFaction)
         NS.DB:UpdateTargetClass(entry.key, validClass)
     end
 
+    local validFaction = (type(unitFaction) == "string" and not IsSecret(unitFaction) and unitFaction ~= "")
+        and (NS.NormalizeFaction and NS.NormalizeFaction(unitFaction) or unitFaction)
+        or nil
     local effectiveClass = validClass or entry.targetClass
+    local effectiveFaction = validFaction
+        or entry.targetFaction
+        or (entry.listType == NS.LIST_KOS and NS.GetEnemyFaction and NS.GetEnemyFaction() or nil)
     local now = Now()
     local settings = (NS.DB and NS.DB:GetSettings()) or {}
     local playerCD = NS.ALERT_PLAYER_COOLDOWN or 300
@@ -302,6 +308,7 @@ local function HandleDetectedEntry(entry, classFile, isSameFaction)
         local existing = recentSightings[entry.key]
         local isNewOrChanged = (not existing)
             or (existing.targetClass ~= effectiveClass)
+            or (existing.targetFaction ~= effectiveFaction)
             or (existing.listType ~= NS.LIST_KOS)
 
         recentSightings[entry.key] = {
@@ -310,6 +317,7 @@ local function HandleDetectedEntry(entry, classFile, isSameFaction)
             listType = NS.LIST_KOS,
             isSameFaction = false,
             targetClass = effectiveClass,
+            targetFaction = effectiveFaction,
             reason = entry.reason,
             addedBy = entry.addedBy,
             addedByClass = entry.addedByClass,
@@ -355,6 +363,7 @@ local function HandleDetectedEntry(entry, classFile, isSameFaction)
                 local existing = recentSightings[entry.key]
                 local isNewOrChanged = (not existing)
                     or (existing.targetClass ~= effectiveClass)
+                    or (existing.targetFaction ~= effectiveFaction)
                     or (existing.listType ~= NS.LIST_WATCH)
                     or (existing.isSameFaction ~= isSameFaction)
 
@@ -364,6 +373,7 @@ local function HandleDetectedEntry(entry, classFile, isSameFaction)
                     listType = NS.LIST_WATCH,
                     isSameFaction = isSameFaction,
                     targetClass = effectiveClass,
+                    targetFaction = effectiveFaction,
                     reason = entry.reason,
                     addedBy = entry.addedBy,
                     addedByClass = entry.addedByClass,
@@ -644,7 +654,18 @@ local function ScanUnit(unit)
         end
     end
 
-    HandleDetectedEntry(entry, classFile, isSameFaction)
+    local unitFaction = nil
+    if NS.GetUnitFaction then
+        local okUF, uf = pcall(NS.GetUnitFaction, unit)
+        if okUF and type(uf) == "string" and not IsSecret(uf) and uf ~= "" then
+            unitFaction = uf
+        end
+    end
+    if unitFaction and NS.DB and NS.DB.UpdateTargetFaction then
+        NS.DB:UpdateTargetFaction(entry.key, unitFaction)
+    end
+
+    HandleDetectedEntry(entry, classFile, isSameFaction, unitFaction)
     ObserveKoSLifeState(unit, entry)
 end
 
@@ -694,6 +715,7 @@ end
 local function UpdateSightingFromEntry(sighting, entry)
     local updated = false
     local targetClass = entry.targetClass or sighting.targetClass
+    local targetFaction = entry.targetFaction or sighting.targetFaction
 
     if sighting.listType ~= entry.listType then
         sighting.listType = entry.listType
@@ -709,6 +731,10 @@ local function UpdateSightingFromEntry(sighting, entry)
     end
     if sighting.targetClass ~= targetClass then
         sighting.targetClass = targetClass
+        updated = true
+    end
+    if sighting.targetFaction ~= targetFaction then
+        sighting.targetFaction = targetFaction
         updated = true
     end
     if sighting.reason ~= entry.reason then
@@ -872,6 +898,17 @@ local function CheckGroupForWatchedPlayers()
                         end
                         if classFile and NS.DB.UpdateTargetClass then
                             NS.DB:UpdateTargetClass(entry.key, classFile)
+                        end
+
+                        local memberFaction = nil
+                        if NS.GetUnitFaction then
+                            local okFaction, mf = pcall(NS.GetUnitFaction, unit)
+                            if okFaction and type(mf) == "string" and not IsSecret(mf) and mf ~= "" then
+                                memberFaction = mf
+                            end
+                        end
+                        if memberFaction and NS.DB.UpdateTargetFaction then
+                            NS.DB:UpdateTargetFaction(entry.key, memberFaction)
                         end
 
                         local groupType = inRaid and "Raid" or "Party"
@@ -1064,6 +1101,7 @@ function Detector:TriggerTestAlert()
         name = "Arthas Menethil",
         listType = NS.LIST_KOS,
         targetClass = "ROGUE",
+        targetFaction = (NS.GetEnemyFaction and NS.GetEnemyFaction()) or "Horde",
         reason = "Ganked guildies in Stranglethorn Vale",
         addedBy = playerName,
         addedByClass = playerClass,
@@ -1100,6 +1138,7 @@ function Detector:TriggerTestWatchAlert()
         name = "Jamais Vu",
         listType = NS.LIST_WATCH,
         targetClass = "PRIEST",
+        targetFaction = (NS.GetPlayerFaction and NS.GetPlayerFaction()) or "Alliance",
         reason = "Steals mining nodes while others fight mobs",
         addedBy = playerName,
         addedByClass = playerClass,

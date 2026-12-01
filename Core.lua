@@ -534,6 +534,88 @@ function NS.IsInSanctuaryOrNeutralHub()
     return false
 end
 
+-- Normalize faction string to canonical "Alliance" or "Horde" (or nil)
+function NS.NormalizeFaction(raw)
+    if raw == nil or IsSecretValue(raw) or type(raw) ~= "string" then
+        return nil
+    end
+    local cleaned = raw:gsub("^%s+", ""):gsub("%s+$", "")
+    if cleaned == "" then
+        return nil
+    end
+    local lower = string.lower(cleaned)
+    if lower == "alliance" or lower == "a" then
+        return "Alliance"
+    elseif lower == "horde" or lower == "h" then
+        return "Horde"
+    end
+    return nil
+end
+
+-- Safely read local player's faction ("Alliance", "Horde", or nil)
+function NS.GetPlayerFaction()
+    if type(UnitFactionGroup) ~= "function" then
+        return nil
+    end
+    local ok, faction = pcall(UnitFactionGroup, "player")
+    if not ok or IsSecretValue(faction) or type(faction) ~= "string" then
+        return nil
+    end
+    return NS.NormalizeFaction(faction)
+end
+
+-- Return the opposing faction of the local player ("Horde" for Alliance, "Alliance" for Horde, else nil)
+function NS.GetEnemyFaction()
+    local playerFaction = NS.GetPlayerFaction()
+    if playerFaction == "Alliance" then
+        return "Horde"
+    elseif playerFaction == "Horde" then
+        return "Alliance"
+    end
+    return nil
+end
+
+-- Safely read a unit's faction ("Alliance", "Horde", or nil)
+function NS.GetUnitFaction(unit)
+    if type(unit) ~= "string" or unit == "" or IsSecretValue(unit) then
+        return nil
+    end
+    if type(UnitExists) ~= "function" or type(UnitFactionGroup) ~= "function" then
+        return nil
+    end
+    local okExists, exists = pcall(UnitExists, unit)
+    if not okExists or IsSecretValue(exists) or not exists then
+        return nil
+    end
+    local okFaction, faction = pcall(UnitFactionGroup, unit)
+    if not okFaction or IsSecretValue(faction) or type(faction) ~= "string" then
+        return nil
+    end
+    return NS.NormalizeFaction(faction)
+end
+
+-- Return classic faction banner texture path and texcoords (or nil)
+function NS.GetFactionIcon(faction)
+    local norm = NS.NormalizeFaction(faction)
+    if norm == "Alliance" then
+        return "Interface\\Icons\\INV_BannerPVP_02", 0.08, 0.92, 0.08, 0.92
+    elseif norm == "Horde" then
+        return "Interface\\Icons\\INV_BannerPVP_01", 0.08, 0.92, 0.08, 0.92
+    end
+    return nil
+end
+
+-- Return faction name wrapped in faction color escape sequence (or nil)
+function NS.FormatFactionColored(faction)
+    local norm = NS.NormalizeFaction(faction)
+    if norm == "Alliance" then
+        return "|cff3b82f6Alliance|r"
+    elseif norm == "Horde" then
+        return "|cffff4040Horde|r"
+    end
+    return nil
+end
+
 -- Determine whether a unit belongs to the player's faction: true (same), false (enemy), nil (indeterminate)
 function NS.IsUnitSameFaction(unit)
     if type(unit) ~= "string" or unit == "" then

@@ -22,6 +22,9 @@ local INSET_BACKDROP = {
     insets = { left = 3, right = 3, top = 3, bottom = 3 },
 }
 
+local POPUP_HEIGHT_KOS = 254
+local POPUP_HEIGHT_WATCH = 302
+
 local frame = nil
 local initialized = false
 
@@ -30,8 +33,40 @@ local state = {
     listType = nil,
     prefillName = nil,
     prefillClass = nil,
+    faction = nil, -- "Alliance", "Horde", or nil (Unknown)
     editEntry = nil,
 }
+
+local function NormalizeFactionSafe(raw)
+    if NS.NormalizeFaction then
+        return NS.NormalizeFaction(raw)
+    end
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local lower = string.lower(raw)
+    if lower == "alliance" then
+        return "Alliance"
+    elseif lower == "horde" then
+        return "Horde"
+    end
+    return nil
+end
+
+local function GetFactionIconSafe(faction)
+    if not faction then
+        return nil
+    end
+    if NS.GetFactionIcon then
+        return NS.GetFactionIcon(faction)
+    end
+    if faction == "Alliance" then
+        return "Interface\\Icons\\INV_BannerPVP_02", 0.08, 0.92, 0.08, 0.92
+    elseif faction == "Horde" then
+        return "Interface\\Icons\\INV_BannerPVP_01", 0.08, 0.92, 0.08, 0.92
+    end
+    return nil
+end
 
 local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     if target and target.SetBackdrop then
@@ -117,6 +152,62 @@ local function SetErrorMessage(msg)
     end
 end
 
+local function UpdateFactionButtons()
+    if not frame or not frame.factionButtons then
+        return
+    end
+    local list = {
+        frame.factionButtons.unknown,
+        frame.factionButtons.alliance,
+        frame.factionButtons.horde,
+    }
+    for i = 1, #list do
+        local btn = list[i]
+        if btn then
+            local isActive = (btn.factionValue == state.faction)
+            btn.isActive = isActive
+            if isActive then
+                ApplyBackdrop(btn, INSET_BACKDROP, 0.28, 0.22, 0.08, 0.96, 1.0, 0.82, 0.18, 1.0)
+                if btn.label then
+                    btn.label:SetTextColor(1.0, 0.86, 0.24)
+                end
+            else
+                ApplyBackdrop(btn, INSET_BACKDROP, 0.04, 0.05, 0.08, 0.92, 0.38, 0.34, 0.24, 0.72)
+                if btn.label then
+                    btn.label:SetTextColor(0.74, 0.74, 0.72)
+                end
+            end
+        end
+    end
+end
+
+local function ApplyPopupLayout(showFaction)
+    if not frame then
+        return
+    end
+    if frame.factionHeader then
+        frame.factionHeader:SetShown(showFaction)
+    end
+    if frame.factionRow then
+        frame.factionRow:SetShown(showFaction)
+    end
+
+    local headerY = showFaction and -146 or -98
+    local boxY = showFaction and -162 or -114
+
+    frame:SetHeight(showFaction and POPUP_HEIGHT_WATCH or POPUP_HEIGHT_KOS)
+
+    frame.reasonHeader:ClearAllPoints()
+    frame.reasonHeader:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, headerY)
+
+    frame.charCountText:ClearAllPoints()
+    frame.charCountText:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -20, headerY)
+
+    frame.reasonBg:ClearAllPoints()
+    frame.reasonBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, boxY)
+    frame.reasonBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, boxY)
+end
+
 local function SubmitPopup()
     if not frame then
         return
@@ -152,11 +243,17 @@ local function SubmitPopup()
         return
     end
 
+    local resolvedFaction = state.faction
+    if not resolvedFaction and state.listType == NS.LIST_KOS and NS.GetEnemyFaction then
+        resolvedFaction = NormalizeFactionSafe(NS.GetEnemyFaction())
+    end
+
     local payload = {
         name = normalizedName,
         listType = state.listType or NS.LIST_KOS,
         reason = reason,
         targetClass = state.prefillClass,
+        targetFaction = resolvedFaction or "",
     }
 
     local entry, err = NS.DB:UpsertEntry(payload, false)
@@ -318,6 +415,83 @@ local function EnsureFrame()
         nameBox:SetFocus()
     end)
 
+    -- Optional Faction toggle row (shown for Watch List entries only)
+    local factionHeader = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    factionHeader:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -96)
+    factionHeader:SetTextColor(0.78, 0.76, 0.70)
+    factionHeader:SetText("Faction (optional):")
+    factionHeader:Hide()
+    frame.factionHeader = factionHeader
+
+    local factionRow = CreateFrame("Frame", nil, frame)
+    factionRow:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -112)
+    factionRow:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -112)
+    factionRow:SetHeight(24)
+    factionRow:Hide()
+    frame.factionRow = factionRow
+
+    local function CreateFactionToggleButton(parent, width, labelText, factionValue, iconLeftOffset)
+        local btn = SafeCreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
+        btn:SetSize(width, 24)
+        btn:EnableMouse(true)
+        btn.factionValue = factionValue
+        ApplyBackdrop(btn, INSET_BACKDROP, 0.04, 0.05, 0.08, 0.92, 0.38, 0.34, 0.24, 0.72)
+
+        local hoverTex = btn:CreateTexture(nil, "HIGHLIGHT")
+        hoverTex:SetAllPoints(btn)
+        hoverTex:SetColorTexture(1.0, 0.84, 0.30, 0.14)
+
+        local label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        label:SetText(labelText)
+        label:SetTextColor(0.74, 0.74, 0.72)
+        btn.label = label
+
+        if factionValue then
+            local tex, left, right, top, bottom = GetFactionIconSafe(factionValue)
+            local icon = btn:CreateTexture(nil, "ARTWORK")
+            icon:SetSize(12, 12)
+            icon:SetPoint("LEFT", btn, "LEFT", iconLeftOffset or 22, 0)
+            if tex then
+                icon:SetTexture(tex)
+                if icon.SetTexCoord then
+                    icon:SetTexCoord(left or 0.08, right or 0.92, top or 0.08, bottom or 0.92)
+                end
+                if icon.SetVertexColor then
+                    icon:SetVertexColor(1, 1, 1, 1)
+                end
+            end
+            btn.icon = icon
+
+            label:SetPoint("LEFT", icon, "RIGHT", 5, 0)
+            label:SetJustifyH("LEFT")
+        else
+            label:SetPoint("CENTER", btn, "CENTER", 0, 0)
+            label:SetJustifyH("CENTER")
+        end
+
+        btn:SetScript("OnClick", function(self)
+            state.faction = self.factionValue
+            UpdateFactionButtons()
+        end)
+
+        return btn
+    end
+
+    local unknownBtn = CreateFactionToggleButton(factionRow, 109, "Unknown", nil)
+    unknownBtn:SetPoint("LEFT", factionRow, "LEFT", 0, 0)
+
+    local allianceBtn = CreateFactionToggleButton(factionRow, 109, "Alliance", "Alliance", 22)
+    allianceBtn:SetPoint("LEFT", unknownBtn, "RIGHT", 6, 0)
+
+    local hordeBtn = CreateFactionToggleButton(factionRow, 110, "Horde", "Horde", 28)
+    hordeBtn:SetPoint("LEFT", allianceBtn, "RIGHT", 6, 0)
+
+    frame.factionButtons = {
+        unknown = unknownBtn,
+        alliance = allianceBtn,
+        horde = hordeBtn,
+    }
+
     -- Reason Label
     local reasonHeader = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     reasonHeader:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -98)
@@ -425,7 +599,7 @@ function Popup:Hide()
     end
 end
 
-function Popup:OpenAdd(listType, prefillName, prefillClass)
+function Popup:OpenAdd(listType, prefillName, prefillClass, prefillFaction)
     if not NS.GetGuildKey or not NS.GetGuildKey() then
         if NS.Print then
             NS.Print("You must be in a guild to add players to GuildKoS.")
@@ -439,11 +613,17 @@ function Popup:OpenAdd(listType, prefillName, prefillClass)
     end
     local resolvedType = (listType == NS.LIST_WATCH) and NS.LIST_WATCH or NS.LIST_KOS
     local normalized = (prefillName and NS.NormalizeName) and NS.NormalizeName(prefillName) or nil
+    local normPrefillFaction = NormalizeFactionSafe(prefillFaction)
 
     state.mode = "ADD"
     state.listType = resolvedType
     state.prefillName = normalized
     state.prefillClass = (type(prefillClass) == "string" and prefillClass ~= "") and prefillClass or nil
+    if resolvedType == NS.LIST_KOS then
+        state.faction = (NS.GetEnemyFaction and NormalizeFactionSafe(NS.GetEnemyFaction())) or normPrefillFaction
+    else
+        state.faction = normPrefillFaction
+    end
     state.editEntry = nil
 
     if resolvedType == NS.LIST_KOS then
@@ -455,6 +635,9 @@ function Popup:OpenAdd(listType, prefillName, prefillClass)
         f.headerAccent:SetColorTexture(0.85, 0.68, 0.18, 0.75)
         f.confirmBtn:SetText("Add to Watch")
     end
+
+    ApplyPopupLayout(resolvedType == NS.LIST_WATCH)
+    UpdateFactionButtons()
 
     if normalized and normalized ~= "" then
         f.targetHeader:SetText("Target Player:")
@@ -502,11 +685,17 @@ function Popup:OpenEdit(entry)
         return
     end
     local resolvedType = (entry.listType == NS.LIST_WATCH) and NS.LIST_WATCH or NS.LIST_KOS
+    local entryFaction = NormalizeFactionSafe(entry.targetFaction)
 
     state.mode = "EDIT"
     state.listType = resolvedType
     state.prefillName = entry.name
     state.prefillClass = entry.targetClass
+    if resolvedType == NS.LIST_KOS then
+        state.faction = entryFaction or (NS.GetEnemyFaction and NormalizeFactionSafe(NS.GetEnemyFaction())) or nil
+    else
+        state.faction = entryFaction
+    end
     state.editEntry = entry
 
     if resolvedType == NS.LIST_KOS then
@@ -516,6 +705,9 @@ function Popup:OpenEdit(entry)
         f.titleText:SetText("|cffffcc33Edit Watch List Entry|r")
         f.headerAccent:SetColorTexture(0.85, 0.68, 0.18, 0.75)
     end
+
+    ApplyPopupLayout(resolvedType == NS.LIST_WATCH)
+    UpdateFactionButtons()
 
     f.targetHeader:SetText("Target Player:")
     f.targetNameText:SetText(FormatTargetDisplay(entry.name, entry.targetClass, resolvedType))
