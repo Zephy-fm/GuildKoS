@@ -2,7 +2,7 @@
 ## Title: GuildKoS
 ## Notes: Lightweight guild-shared Kill on Sight and Watch list for WoW Forever.
 ## Author: GuildKoS
-## Version: 1.0.0
+## Version: @project-version@
 ## SavedVariables: GuildKoSDB
 
 Core.lua

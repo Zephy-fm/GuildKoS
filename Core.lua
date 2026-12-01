@@ -1,8 +1,27 @@
 local addonName, NS = ...
 
+local function ResolveVersion()
+    local ver = nil
+    if C_AddOns and C_AddOns.GetAddOnMetadata then
+        local ok, v = pcall(C_AddOns.GetAddOnMetadata, addonName or "GuildKoS", "Version")
+        if ok and type(v) == "string" then
+            ver = v
+        end
+    elseif GetAddOnMetadata then
+        local ok, v = pcall(GetAddOnMetadata, addonName or "GuildKoS", "Version")
+        if ok and type(v) == "string" then
+            ver = v
+        end
+    end
+    if not ver or ver == "" or string.find(ver, "@", 1, true) then
+        return "1.0.0"
+    end
+    return (ver:gsub("^[vV]", ""))
+end
+
 -- Shared constants
 NS.ADDON_NAME = "GuildKoS"
-NS.VERSION = "1.0.0"
+NS.VERSION = ResolveVersion()
 NS.COMM_PREFIX = "GKOS1"
 NS.MAX_REASON_LEN = 140
 NS.LIST_KOS = "KOS"

@@ -4,11 +4,15 @@ A lightweight, standalone guild-shared **Kill on Sight (KoS)** and **Watch List*
 
 ## Installation
 
-1. Copy the `GuildKoS` folder into your World of Warcraft Forever AddOns directory:
+### Via CurseForge (Recommended)
+Install **Guild Kill On Sight List (GuildKoS)** directly from CurseForge or the CurseForge app.
+
+### Manual Installation
+1. Download the latest release zip (or clone this repo into a folder named `GuildKoS`) and place it in your World of Warcraft Forever AddOns directory:
    ```
    <WoW Forever>/Interface/AddOns/GuildKoS
    ```
-2. Verify that `GuildKoS/GuildKoS.toc` sits directly inside `Interface/AddOns/GuildKoS/`.
+2. Verify that `GuildKoS.toc` sits directly inside `Interface/AddOns/GuildKoS/GuildKoS.toc`.
 3. Restart the client (or run `/reload`) and enable **GuildKoS** on the AddOns list.
 
 ## Features
