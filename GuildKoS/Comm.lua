@@ -29,11 +29,29 @@ local lastSyncRequestAt = 0
 local pendingOfferToken = 0
 local pendingOfferMeta = nil
 
+local function IsMessagingLockedDown()
+    if C_ChatInfo and type(C_ChatInfo.InChatMessagingLockdown) == "function" then
+        local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
+        if ok and locked then
+            return true
+        end
+    end
+    return false
+end
+
 local function RegisterPrefix(prefix)
-    if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
-        return C_ChatInfo.RegisterAddonMessagePrefix(prefix)
-    elseif RegisterAddonMessagePrefix then
-        return RegisterAddonMessagePrefix(prefix)
+    if C_ChatInfo and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function" then
+        local ok, result = pcall(C_ChatInfo.RegisterAddonMessagePrefix, prefix)
+        if ok then
+            return result
+        end
+        return false
+    elseif type(RegisterAddonMessagePrefix) == "function" then
+        local ok, result = pcall(RegisterAddonMessagePrefix, prefix)
+        if ok then
+            return result
+        end
+        return false
     end
     return false
 end
@@ -42,13 +60,24 @@ local function SendAddonPayload(prefix, payload)
     if not IsInGuild or not IsInGuild() then
         return false
     end
+    if IsMessagingLockedDown() then
+        return false
+    end
     if not payload or payload == "" or #payload > MAX_PAYLOAD_BYTES then
         return false
     end
-    if C_ChatInfo and C_ChatInfo.SendAddonMessage then
-        return C_ChatInfo.SendAddonMessage(prefix, payload, "GUILD")
-    elseif SendAddonMessage then
-        return SendAddonMessage(prefix, payload, "GUILD")
+    if C_ChatInfo and type(C_ChatInfo.SendAddonMessage) == "function" then
+        local ok, result = pcall(C_ChatInfo.SendAddonMessage, prefix, payload, "GUILD")
+        if ok then
+            return result
+        end
+        return false
+    elseif type(SendAddonMessage) == "function" then
+        local ok, result = pcall(SendAddonMessage, prefix, payload, "GUILD")
+        if ok then
+            return result
+        end
+        return false
     end
     return false
 end
@@ -315,6 +344,16 @@ local function OnQueueUpdate(_, elapsed)
     end
     elapsedSinceSend = 0
 
+    if #highQueue == 0 and #bulkQueue == 0 then
+        queueRunning = false
+        commFrame:SetScript("OnUpdate", nil)
+        return
+    end
+
+    if IsMessagingLockedDown() then
+        return
+    end
+
     local payload
     if #highQueue > 0 then
         payload = table.remove(highQueue, 1)
@@ -484,13 +523,16 @@ local function HandleSyncOffer(fields)
 end
 
 local function HandleAddonMessage(prefix, message, channel, sender)
-    if prefix ~= NS.COMM_PREFIX then
+    if NS.IsSecretValue(prefix) or prefix ~= NS.COMM_PREFIX then
         return
     end
-    if channel ~= "GUILD" then
+    if NS.IsSecretValue(channel) or channel ~= "GUILD" then
         return
     end
-    if not message or message == "" or NS.IsSecretValue(message) then
+    if not message or NS.IsSecretValue(message) or message == "" then
+        return
+    end
+    if NS.IsSecretValue(sender) then
         return
     end
 

@@ -31,16 +31,18 @@ local function EnsureClearHooks(tooltip)
     end
 end
 
-local function OnTooltipUnit(tooltip)
+local function OnTooltipUnit(tooltip, isLegacy)
     if NS.IsInOpenWorld and not NS.IsInOpenWorld() then
         return
     end
-    tooltip = tooltip or GameTooltip
-    if not tooltip then
+    if not GameTooltip or tooltip ~= GameTooltip then
         return
     end
-    if type(tooltip.IsForbidden) == "function" and tooltip:IsForbidden() then
-        return
+    if type(tooltip.IsForbidden) == "function" then
+        local okForbidden, forbidden = pcall(tooltip.IsForbidden, tooltip)
+        if not okForbidden or forbidden then
+            return
+        end
     end
     if type(tooltip.GetUnit) ~= "function" or type(tooltip.AddLine) ~= "function" then
         return
@@ -49,14 +51,23 @@ local function OnTooltipUnit(tooltip)
         return
     end
 
-    EnsureClearHooks(tooltip)
-
-    if renderedTooltips[tooltip] then
-        return
+    if isLegacy then
+        EnsureClearHooks(tooltip)
+        if renderedTooltips[tooltip] then
+            return
+        end
     end
 
     local okUnit, rawName, unit = pcall(tooltip.GetUnit, tooltip)
-    if not okUnit or not unit or IsSecret(unit) then
+    if not okUnit or IsSecret(unit) or type(unit) ~= "string" or unit == "" then
+        return
+    end
+
+    if NS.Detector and NS.Detector.CheckUnit then
+        pcall(NS.Detector.CheckUnit, NS.Detector, unit)
+    end
+
+    if type(UnitExists) ~= "function" or type(UnitIsPlayer) ~= "function" then
         return
     end
 
@@ -70,7 +81,18 @@ local function OnTooltipUnit(tooltip)
         return
     end
 
-    local normName = NS.GetUnitNameNormalized(unit)
+    local normName = nil
+    if type(UnitName) == "function" then
+        local okName, unitName = pcall(UnitName, unit)
+        if okName and type(unitName) == "string" and not IsSecret(unitName) then
+            normName = NS.NormalizeName(unitName)
+        end
+    elseif NS.GetUnitNameNormalized then
+        local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
+        if okNorm and type(value) == "string" and not IsSecret(value) then
+            normName = value
+        end
+    end
     if not normName and type(rawName) == "string" and not IsSecret(rawName) then
         normName = NS.NormalizeName(rawName)
     end
@@ -83,14 +105,18 @@ local function OnTooltipUnit(tooltip)
         return
     end
 
-    local okClass, _, classFile = pcall(UnitClass, unit)
-    if okClass and type(classFile) == "string" and not IsSecret(classFile) and classFile ~= "" then
-        if NS.DB.UpdateTargetClass then
-            NS.DB:UpdateTargetClass(entry.key, classFile)
+    if type(UnitClass) == "function" then
+        local okClass, _, classFile = pcall(UnitClass, unit)
+        if okClass and type(classFile) == "string" and not IsSecret(classFile) and classFile ~= "" then
+            if NS.DB.UpdateTargetClass then
+                NS.DB:UpdateTargetClass(entry.key, classFile)
+            end
         end
     end
 
-    renderedTooltips[tooltip] = true
+    if isLegacy then
+        renderedTooltips[tooltip] = true
+    end
 
     tooltip:AddLine(" ")
 
@@ -104,7 +130,7 @@ local function OnTooltipUnit(tooltip)
     local reasonText = (entry.reason and entry.reason ~= "") and entry.reason or "No reason given"
     tooltip:AddLine(string.format("%s (%s)", reasonText, adderColored), 1, 1, 1, true)
 
-    if type(tooltip.Show) == "function" then
+    if isLegacy and type(tooltip.Show) == "function" then
         pcall(tooltip.Show, tooltip)
     end
 end
@@ -117,10 +143,14 @@ function Tooltip:Init()
 
     if TooltipDataProcessor and type(TooltipDataProcessor.AddTooltipPostCall) == "function"
         and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Unit then
-        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, OnTooltipUnit)
+        TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, function(tooltip)
+            OnTooltipUnit(tooltip, false)
+        end)
     elseif GameTooltip and type(GameTooltip.HookScript) == "function" then
         if type(GameTooltip.HasScript) ~= "function" or GameTooltip:HasScript("OnTooltipSetUnit") then
-            pcall(GameTooltip.HookScript, GameTooltip, "OnTooltipSetUnit", OnTooltipUnit)
+            pcall(GameTooltip.HookScript, GameTooltip, "OnTooltipSetUnit", function(tooltip)
+                OnTooltipUnit(tooltip, true)
+            end)
         end
     end
 end

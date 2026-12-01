@@ -48,6 +48,7 @@ local combatFrame = nil
 local rows = {}
 local initialized = false
 local pendingSecureUpdate = false
+local isDragging = false
 local lastCountdownTick = 0
 local alertElapsed = 0
 local alertActive = false
@@ -252,7 +253,7 @@ local function CreateSightingRow(parent, index)
     row:SetHeight(ROW_HEIGHT)
     row:SetPoint("TOPLEFT", parent, "TOPLEFT", 8, -(HEADER_HEIGHT + 4 + (index - 1) * (ROW_HEIGHT + ROW_SPACING)))
     row:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -8, -(HEADER_HEIGHT + 4 + (index - 1) * (ROW_HEIGHT + ROW_SPACING)))
-    row:RegisterForClicks("AnyUp", "AnyDown")
+    row:RegisterForClicks("AnyUp")
     row:SetAttribute("type", "macro")
     row:SetAttribute("macrotext", "")
     row:Hide()
@@ -305,6 +306,10 @@ end
 local function EnsureSightingsFrame()
     if sightingsFrame then
         return sightingsFrame
+    end
+    if IsLockedDown() then
+        pendingSecureUpdate = true
+        return nil
     end
 
     sightingsFrame = CreateFrame("Frame", "GuildKoSSightingsFrame", UIParent, BACKDROP_TEMPLATE)
@@ -395,13 +400,19 @@ local function EnsureSightingsFrame()
         if settings and settings.lockSightings then
             return
         end
+        isDragging = true
         self:StartMoving()
     end)
     sightingsFrame:SetScript("OnDragStop", function(self)
+        if not isDragging then
+            return
+        end
         if IsLockedDown() then
+            pendingSecureUpdate = true
             return
         end
         self:StopMovingOrSizing()
+        isDragging = false
         SaveSightingsPosition()
     end)
 
@@ -415,7 +426,7 @@ local function EnsureSightingsFrame()
         UpdateCountdowns()
     end)
 
-    -- Pre-allocate pooled secure rows once (outside combat at Init)
+    -- Pre-allocate pooled secure rows once on lazy frame creation (strictly outside combat)
     for i = 1, MAX_ROWS do
         rows[i] = CreateSightingRow(sightingsFrame, i)
     end
@@ -430,6 +441,8 @@ local function EnsureAlertFrame()
         return alertFrame
     end
 
+    -- Purely non-secure visual frame (EnableMouse(false), no secure children)
+    -- so combat alerts can resize/show/hide cleanly without causing taint.
     alertFrame = CreateFrame("Frame", "GuildKoSAlertBanner", UIParent, BACKDROP_TEMPLATE)
     alertFrame:SetSize(430, 92)
     alertFrame:SetPoint("TOP", UIParent, "TOP", 0, -140)
@@ -494,43 +507,58 @@ local function EnsureAlertFrame()
 end
 
 function Sightings:UpdateVisibility()
-    if not sightingsFrame then
-        if IsLockedDown() then
-            pendingSecureUpdate = true
-            return
-        end
-        EnsureSightingsFrame()
-    end
-
     local settings = GetSettingsSafe()
     local shouldShow = (settings and settings.showRecentSightings == true) and IsOpenWorld()
     local isLocked = settings and settings.lockSightings == true
 
-    -- Update non-secure hint text immediately (safe in combat)
-    if sightingsFrame.hintText then
-        sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
+    if not shouldShow and not sightingsFrame then
+        return
     end
 
     if IsLockedDown() then
+        -- Update non-secure hint text immediately (safe in combat)
+        if sightingsFrame and sightingsFrame.hintText then
+            sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
+        end
         pendingSecureUpdate = true
         return
     end
 
+    if shouldShow and not sightingsFrame then
+        if not EnsureSightingsFrame() then
+            return
+        end
+    end
+
+    if not sightingsFrame then
+        return
+    end
+
+    if sightingsFrame.hintText then
+        sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
+    end
+
     if shouldShow then
-        sightingsFrame:Show()
+        if isLocked and isDragging then
+            sightingsFrame:StopMovingOrSizing()
+            isDragging = false
+            SaveSightingsPosition()
+        end
         self:Refresh()
+        sightingsFrame:Show()
     else
+        if isDragging then
+            sightingsFrame:StopMovingOrSizing()
+            isDragging = false
+            SaveSightingsPosition()
+        end
         sightingsFrame:Hide()
     end
 end
 
 function Sightings:Refresh()
     if not sightingsFrame then
-        if IsLockedDown() then
-            pendingSecureUpdate = true
-            return
-        end
-        EnsureSightingsFrame()
+        return
     end
 
     local settings = GetSettingsSafe()
@@ -642,19 +670,31 @@ function Sightings:Init()
     initialized = true
 
     EnsureAlertFrame()
-    if not IsLockedDown() then
-        EnsureSightingsFrame()
-    else
-        pendingSecureUpdate = true
-    end
 
     combatFrame = CreateFrame("Frame")
     combatFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+    combatFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
     combatFrame:SetScript("OnEvent", function(_, event)
-        if event == "PLAYER_REGEN_ENABLED" and pendingSecureUpdate then
-            pendingSecureUpdate = false
-            Sightings:UpdateVisibility()
-            Sightings:Refresh()
+        if event == "PLAYER_REGEN_DISABLED" then
+            if isDragging and sightingsFrame then
+                if not IsLockedDown() then
+                    sightingsFrame:StopMovingOrSizing()
+                    isDragging = false
+                    SaveSightingsPosition()
+                else
+                    pendingSecureUpdate = true
+                end
+            end
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if isDragging and sightingsFrame and not IsLockedDown() then
+                sightingsFrame:StopMovingOrSizing()
+                isDragging = false
+                SaveSightingsPosition()
+            end
+            if pendingSecureUpdate then
+                pendingSecureUpdate = false
+                Sightings:UpdateVisibility()
+            end
         end
     end)
 
