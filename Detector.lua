@@ -13,6 +13,7 @@ local lastOutboundKill = {}
 local lastKillAnnounced = {}
 local pendingKills = {}
 local seenAliveInCombat = {}
+local notifiedGroupKeys = {}
 
 local ALIVE_KILL_WINDOW = 20
 
@@ -82,10 +83,22 @@ local function Now()
     return (type(GetTime) == "function" and GetTime()) or 0
 end
 
-local function PlayAlertSound(soundID)
-    if type(PlaySound) == "function" and soundID then
-        pcall(PlaySound, soundID, "Master")
+local function PlayConfiguredAlertSound(soundName, channel, fallbackSoundID)
+    if NS.PlayConfiguredSound then
+        pcall(NS.PlayConfiguredSound, soundName, channel)
+    elseif type(PlaySound) == "function" and fallbackSoundID then
+        pcall(PlaySound, fallbackSoundID, channel or "Master")
     end
+end
+
+local function IsInSanctuary()
+    if NS.IsInSanctuaryOrNeutralHub then
+        local ok, inSanctuary = pcall(NS.IsInSanctuaryOrNeutralHub)
+        if ok and not IsSecret(inSanctuary) and inSanctuary == true then
+            return true
+        end
+    end
+    return false
 end
 
 local function RefreshSightingsUI(force)
@@ -266,7 +279,7 @@ local function FlushKillBucket(victimKey)
     PrintChatLine(line2)
 end
 
-local function HandleDetectedEntry(entry, classFile)
+local function HandleDetectedEntry(entry, classFile, isSameFaction)
     if not IsOpenWorld() then
         return
     end
@@ -287,11 +300,15 @@ local function HandleDetectedEntry(entry, classFile)
 
     if entry.listType == NS.LIST_KOS then
         local existing = recentSightings[entry.key]
-        local isNewOrChanged = (not existing) or (existing.targetClass ~= effectiveClass)
+        local isNewOrChanged = (not existing)
+            or (existing.targetClass ~= effectiveClass)
+            or (existing.listType ~= NS.LIST_KOS)
 
         recentSightings[entry.key] = {
             key = entry.key,
             name = entry.name,
+            listType = NS.LIST_KOS,
+            isSameFaction = false,
             targetClass = effectiveClass,
             reason = entry.reason,
             addedBy = entry.addedBy,
@@ -303,30 +320,65 @@ local function HandleDetectedEntry(entry, classFile)
         EnsureCleanupTicker()
         RefreshSightingsUI(isNewOrChanged)
 
-        local lastPlayer = lastKosAlertByPlayer[entry.key]
-        local playerReady = (not lastPlayer) or ((now - lastPlayer) >= playerCD)
-        local globalReady = (not lastKosAlertGlobal) or ((now - lastKosAlertGlobal) >= globalCD)
+        local mutedInSanctuary = (settings.muteKosInSanctuary == true) and IsInSanctuary()
+        if not mutedInSanctuary then
+            local lastPlayer = lastKosAlertByPlayer[entry.key]
+            local playerReady = (not lastPlayer) or ((now - lastPlayer) >= playerCD)
+            local globalReady = (not lastKosAlertGlobal) or ((now - lastKosAlertGlobal) >= globalCD)
 
-        if playerReady and globalReady and (settings.kosAlertEnabled or settings.kosAlertSound) then
-            lastKosAlertByPlayer[entry.key] = now
-            lastKosAlertGlobal = now
+            if playerReady and globalReady and (settings.kosAlertEnabled or settings.kosAlertSound) then
+                lastKosAlertByPlayer[entry.key] = now
+                lastKosAlertGlobal = now
 
-            if NS.FireCallback then
-                NS.FireCallback("ALERT_TRIGGERED", entry, false)
-            end
+                if NS.FireCallback then
+                    NS.FireCallback("ALERT_TRIGGERED", entry, false)
+                end
 
-            if settings.kosAlertEnabled and NS.Sightings and NS.Sightings.ShowAlert then
-                pcall(NS.Sightings.ShowAlert, NS.Sightings, entry, false)
-            end
+                if settings.kosAlertEnabled and NS.Sightings and NS.Sightings.ShowAlert then
+                    pcall(NS.Sightings.ShowAlert, NS.Sightings, entry, false)
+                end
 
-            if settings.kosAlertSound then
-                local soundID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
-                PlayAlertSound(soundID)
+                if settings.kosAlertSound then
+                    local fallbackID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
+                    PlayConfiguredAlertSound(
+                        settings.kosSoundName or "Raid Warning",
+                        settings.kosSoundChannel or "Master",
+                        fallbackID
+                    )
+                end
             end
         end
     elseif entry.listType == NS.LIST_WATCH then
-        -- Watched players NEVER trigger a UI alert and NEVER enter Recent Sightings.
-        if settings.watchAlertSound then
+        if settings.showWatchedInSightings == true then
+            local blockedByFaction = (isSameFaction == true) and (not settings.showSameFactionWatchInSightings)
+            if not blockedByFaction then
+                local existing = recentSightings[entry.key]
+                local isNewOrChanged = (not existing)
+                    or (existing.targetClass ~= effectiveClass)
+                    or (existing.listType ~= NS.LIST_WATCH)
+                    or (existing.isSameFaction ~= isSameFaction)
+
+                recentSightings[entry.key] = {
+                    key = entry.key,
+                    name = entry.name,
+                    listType = NS.LIST_WATCH,
+                    isSameFaction = isSameFaction,
+                    targetClass = effectiveClass,
+                    reason = entry.reason,
+                    addedBy = entry.addedBy,
+                    addedByClass = entry.addedByClass,
+                    lastSeen = now,
+                    expiresAt = now + (NS.SIGHTING_DURATION or 30),
+                }
+
+                EnsureCleanupTicker()
+                RefreshSightingsUI(isNewOrChanged)
+            end
+        end
+
+        local alertBlockedByFaction = (isSameFaction == true) and (not settings.watchAlertSameFaction)
+        local mutedInSanctuary = (settings.muteWatchInSanctuary == true) and IsInSanctuary()
+        if not alertBlockedByFaction and not mutedInSanctuary and (settings.watchAlertEnabled or settings.watchAlertSound) then
             local lastPlayer = lastWatchAlertByPlayer[entry.key]
             local playerReady = (not lastPlayer) or ((now - lastPlayer) >= playerCD)
             local globalReady = (not lastWatchAlertGlobal) or ((now - lastWatchAlertGlobal) >= globalCD)
@@ -335,8 +387,22 @@ local function HandleDetectedEntry(entry, classFile)
                 lastWatchAlertByPlayer[entry.key] = now
                 lastWatchAlertGlobal = now
 
-                local soundID = (SOUNDKIT and SOUNDKIT.MAP_PING) or 3175
-                PlayAlertSound(soundID)
+                if NS.FireCallback then
+                    NS.FireCallback("ALERT_TRIGGERED", entry, false)
+                end
+
+                if settings.watchAlertEnabled and NS.Sightings and NS.Sightings.ShowAlert then
+                    pcall(NS.Sightings.ShowAlert, NS.Sightings, entry, false)
+                end
+
+                if settings.watchAlertSound then
+                    local fallbackID = (SOUNDKIT and SOUNDKIT.MAP_PING) or 3175
+                    PlayConfiguredAlertSound(
+                        settings.watchSoundName or "Map Ping",
+                        settings.watchSoundChannel or "Master",
+                        fallbackID
+                    )
+                end
             end
         end
     end
@@ -570,7 +636,15 @@ local function ScanUnit(unit)
         end
     end
 
-    HandleDetectedEntry(entry, classFile)
+    local isSameFaction = nil
+    if NS.IsUnitSameFaction then
+        local okFaction, same = pcall(NS.IsUnitSameFaction, unit)
+        if okFaction and not IsSecret(same) and type(same) == "boolean" then
+            isSameFaction = same
+        end
+    end
+
+    HandleDetectedEntry(entry, classFile, isSameFaction)
     ObserveKoSLifeState(unit, entry)
 end
 
@@ -617,34 +691,70 @@ local function HandleHonorGainChat(msg)
     end
 end
 
-local function OnListUpdated()
-    if not (NS.DB and NS.DB.GetEntry) then
-        return
+local function UpdateSightingFromEntry(sighting, entry)
+    local updated = false
+    local targetClass = entry.targetClass or sighting.targetClass
+
+    if sighting.listType ~= entry.listType then
+        sighting.listType = entry.listType
+        updated = true
+    end
+    if entry.listType == NS.LIST_KOS and sighting.isSameFaction ~= false then
+        sighting.isSameFaction = false
+        updated = true
+    end
+    if sighting.name ~= entry.name then
+        sighting.name = entry.name
+        updated = true
+    end
+    if sighting.targetClass ~= targetClass then
+        sighting.targetClass = targetClass
+        updated = true
+    end
+    if sighting.reason ~= entry.reason then
+        sighting.reason = entry.reason
+        updated = true
+    end
+    if sighting.addedBy ~= entry.addedBy then
+        sighting.addedBy = entry.addedBy
+        updated = true
+    end
+    if sighting.addedByClass ~= entry.addedByClass then
+        sighting.addedByClass = entry.addedByClass
+        updated = true
     end
 
-    for key in pairs(seenAliveInCombat) do
-        local entry = NS.DB:GetEntry(key)
-        if not entry or entry.listType ~= NS.LIST_KOS then
-            seenAliveInCombat[key] = nil
-        end
-    end
+    return updated
+end
 
+local function SyncRecentSightings()
     if next(recentSightings) == nil then
         return
     end
 
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    local showWatch = settings.showWatchedInSightings == true
+    local showSameFactionWatch = settings.showSameFactionWatchInSightings == true
     local changed = false
+
     for key, sighting in pairs(recentSightings) do
-        local entry = NS.DB:GetEntry(key)
-        if not entry or entry.listType ~= NS.LIST_KOS then
+        local entry = (NS.DB and NS.DB.GetEntry) and NS.DB:GetEntry(key) or nil
+        if not entry then
             recentSightings[key] = nil
             changed = true
+        elseif entry.listType == NS.LIST_WATCH then
+            if (not showWatch) or (sighting.isSameFaction == true and not showSameFactionWatch) then
+                recentSightings[key] = nil
+                changed = true
+            elseif UpdateSightingFromEntry(sighting, entry) then
+                changed = true
+            end
+        elseif entry.listType == NS.LIST_KOS then
+            if UpdateSightingFromEntry(sighting, entry) then
+                changed = true
+            end
         else
-            sighting.name = entry.name
-            sighting.targetClass = entry.targetClass or sighting.targetClass
-            sighting.reason = entry.reason
-            sighting.addedBy = entry.addedBy
-            sighting.addedByClass = entry.addedByClass
+            recentSightings[key] = nil
             changed = true
         end
     end
@@ -658,6 +768,142 @@ local function OnListUpdated()
     end
 end
 
+local function OnListUpdated()
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    for key in pairs(seenAliveInCombat) do
+        local entry = NS.DB:GetEntry(key)
+        if not entry or entry.listType ~= NS.LIST_KOS then
+            seenAliveInCombat[key] = nil
+        end
+    end
+
+    SyncRecentSightings()
+end
+
+local function OnSettingsUpdated()
+    SyncRecentSightings()
+end
+
+local function CheckGroupForWatchedPlayers()
+    local inRaid = false
+    if type(IsInRaid) == "function" then
+        local okRaid, val = pcall(IsInRaid)
+        if okRaid and not IsSecret(val) and val == true then
+            inRaid = true
+        end
+    end
+
+    local inGroup = inRaid
+    if not inGroup and type(IsInGroup) == "function" then
+        local okGroup, val = pcall(IsInGroup)
+        if okGroup and not IsSecret(val) and val == true then
+            inGroup = true
+        end
+    end
+
+    if not inGroup then
+        notifiedGroupKeys = {}
+        return
+    end
+
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    if settings.notifyGroupWatch == false then
+        return
+    end
+
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    local prefix = inRaid and "raid" or "party"
+    local maxCount
+    if inRaid then
+        if type(GetNumGroupMembers) == "function" then
+            local okNum, num = pcall(GetNumGroupMembers)
+            if okNum and not IsSecret(num) and type(num) == "number" and num >= 0 then
+                maxCount = num
+            else
+                maxCount = 40
+            end
+        else
+            maxCount = 40
+        end
+    else
+        maxCount = 4
+    end
+
+    local currentKeys = {}
+    for i = 1, maxCount do
+        local unit = prefix .. i
+        local isSelf = false
+        if type(UnitIsUnit) == "function" then
+            local okSelf, same = pcall(UnitIsUnit, unit, "player")
+            if okSelf and not IsSecret(same) and same == true then
+                isSelf = true
+            end
+        end
+
+        if not isSelf then
+            local normName = nil
+            if NS.GetUnitNameNormalized then
+                local okNorm, val = pcall(NS.GetUnitNameNormalized, unit)
+                if okNorm and type(val) == "string" and not IsSecret(val) then
+                    normName = val
+                end
+            end
+
+            local key = normName and NS.NameKey and NS.NameKey(normName) or nil
+            if key then
+                currentKeys[key] = true
+                if not notifiedGroupKeys[key] then
+                    local entry = NS.DB:GetEntry(key)
+                    if entry and entry.listType == NS.LIST_WATCH then
+                        notifiedGroupKeys[key] = true
+
+                        local classFile = nil
+                        if type(UnitClass) == "function" then
+                            local okClass, _, cf = pcall(UnitClass, unit)
+                            if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
+                                classFile = cf
+                            end
+                        end
+                        if classFile and NS.DB.UpdateTargetClass then
+                            NS.DB:UpdateTargetClass(entry.key, classFile)
+                        end
+
+                        local groupType = inRaid and "Raid" or "Party"
+                        local memberColored = NS.ColorByClass
+                            and NS.ColorByClass(entry.name, classFile or entry.targetClass)
+                            or entry.name
+                        local adderColored = NS.ColorByClass
+                            and NS.ColorByClass(entry.addedBy or "Unknown", entry.addedByClass)
+                            or (entry.addedBy or "Unknown")
+                        local reason = (entry.reason and entry.reason ~= "") and entry.reason or "No reason given"
+
+                        if NS.Print then
+                            NS.Print(string.format("%s member %s is on the watch list.", groupType, memberColored))
+                        end
+                        if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+                            DEFAULT_CHAT_FRAME:AddMessage(string.format("%s (%s)", reason, adderColored), 1.0, 0.88, 0.35)
+                        elseif type(print) == "function" then
+                            print(string.format("%s (%s)", reason, adderColored))
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for key in pairs(notifiedGroupKeys) do
+        if not currentKeys[key] then
+            notifiedGroupKeys[key] = nil
+        end
+    end
+end
+
 local function OnWorldStateChanged(isOpenWorld)
     if isOpenWorld == nil then
         isOpenWorld = IsOpenWorld()
@@ -668,9 +914,14 @@ local function OnWorldStateChanged(isOpenWorld)
         StopCleanupTicker()
         RefreshSightingsUI(true)
     end
+    CheckGroupForWatchedPlayers()
 end
 
 local function OnEvent(_, event, arg1)
+    if event == "GROUP_ROSTER_UPDATE" or event == "GROUP_JOINED" then
+        CheckGroupForWatchedPlayers()
+        return
+    end
     if not IsOpenWorld() then
         return
     end
@@ -795,16 +1046,27 @@ function Detector:GetRecentSightings()
     return list
 end
 
+function Detector:CheckGroupForWatchedPlayers()
+    CheckGroupForWatchedPlayers()
+end
+
 function Detector:TriggerTestAlert()
-    local playerName, playerClass = NS.GetPlayerInfo()
+    local okInfo, playerName, playerClass = pcall(NS.GetPlayerInfo)
+    if not okInfo or IsSecret(playerName) or type(playerName) ~= "string" or playerName == "" then
+        playerName = "Guildmaster"
+    end
+    if not okInfo or IsSecret(playerClass) or type(playerClass) ~= "string" or playerClass == "" then
+        playerClass = "PALADIN"
+    end
+
     local sampleEntry = {
         key = "arthas menethil",
         name = "Arthas Menethil",
         listType = NS.LIST_KOS,
         targetClass = "ROGUE",
         reason = "Ganked guildies in Stranglethorn Vale",
-        addedBy = playerName or "Guildmaster",
-        addedByClass = playerClass or "PALADIN",
+        addedBy = playerName,
+        addedByClass = playerClass,
     }
 
     if NS.FireCallback then
@@ -815,8 +1077,49 @@ function Detector:TriggerTestAlert()
         pcall(NS.Sightings.ShowAlert, NS.Sightings, sampleEntry, true)
     end
 
-    local soundID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
-    PlayAlertSound(soundID)
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    local fallbackID = (SOUNDKIT and SOUNDKIT.RAID_WARNING) or 8959
+    PlayConfiguredAlertSound(
+        settings.kosSoundName or "Raid Warning",
+        settings.kosSoundChannel or "Master",
+        fallbackID
+    )
+end
+
+function Detector:TriggerTestWatchAlert()
+    local okInfo, playerName, playerClass = pcall(NS.GetPlayerInfo)
+    if not okInfo or IsSecret(playerName) or type(playerName) ~= "string" or playerName == "" then
+        playerName = "Guildmaster"
+    end
+    if not okInfo or IsSecret(playerClass) or type(playerClass) ~= "string" or playerClass == "" then
+        playerClass = "PALADIN"
+    end
+
+    local sampleEntry = {
+        key = "jamais vu",
+        name = "Jamais Vu",
+        listType = NS.LIST_WATCH,
+        targetClass = "PRIEST",
+        reason = "Steals mining nodes while others fight mobs",
+        addedBy = playerName,
+        addedByClass = playerClass,
+    }
+
+    if NS.FireCallback then
+        NS.FireCallback("ALERT_TRIGGERED", sampleEntry, true)
+    end
+
+    if NS.Sightings and NS.Sightings.ShowAlert then
+        pcall(NS.Sightings.ShowAlert, NS.Sightings, sampleEntry, true)
+    end
+
+    local settings = (NS.DB and NS.DB:GetSettings()) or {}
+    local fallbackID = (SOUNDKIT and SOUNDKIT.MAP_PING) or 3175
+    PlayConfiguredAlertSound(
+        settings.watchSoundName or "Map Ping",
+        settings.watchSoundChannel or "Master",
+        fallbackID
+    )
 end
 
 function Detector:Init()
@@ -838,9 +1141,12 @@ function Detector:Init()
     SafeRegisterEvent(eventFrame, "UNIT_FLAGS")
     SafeRegisterEvent(eventFrame, "CHAT_MSG_SYSTEM")
     SafeRegisterEvent(eventFrame, "CHAT_MSG_COMBAT_HONOR_GAIN")
+    SafeRegisterEvent(eventFrame, "GROUP_ROSTER_UPDATE")
+    SafeRegisterEvent(eventFrame, "GROUP_JOINED")
 
     if NS.RegisterCallback then
         NS.RegisterCallback("LIST_UPDATED", OnListUpdated)
+        NS.RegisterCallback("SETTINGS_UPDATED", OnSettingsUpdated)
         NS.RegisterCallback("WORLD_STATE_CHANGED", OnWorldStateChanged)
     end
 end

@@ -48,6 +48,8 @@ local combatFrame = nil
 local rows = {}
 local initialized = false
 local pendingSecureUpdate = false
+local pendingPositionReset = false
+local inVisibilityUpdate = false
 local isDragging = false
 local lastCountdownTick = 0
 local alertElapsed = 0
@@ -64,6 +66,18 @@ local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     end
 end
 
+local function SetFrameBackdropColors(target, r, g, b, a, br, bg, bb, ba)
+    if not target then
+        return
+    end
+    if target.SetBackdropColor then
+        target:SetBackdropColor(r, g, b, a)
+    end
+    if br and target.SetBackdropBorderColor then
+        target:SetBackdropBorderColor(br, bg, bb, ba or 1)
+    end
+end
+
 local function SafeRegisterEvent(targetFrame, eventName)
     if NS.SafeRegisterEvent then
         return NS.SafeRegisterEvent(targetFrame, eventName)
@@ -76,7 +90,11 @@ local function SafeRegisterEvent(targetFrame, eventName)
 end
 
 local function IsLockedDown()
-    return type(InCombatLockdown) == "function" and InCombatLockdown()
+    if type(InCombatLockdown) ~= "function" then
+        return false
+    end
+    local ok, locked = pcall(InCombatLockdown)
+    return ok and locked == true
 end
 
 local function IsOpenWorld()
@@ -102,9 +120,12 @@ local function GetSettingsSafe()
     return nil
 end
 
-local function FormatTargetName(name, classFile)
+local function FormatTargetName(name, classFile, isWatch)
     if classFile and classFile ~= "" and NS.ColorByClass then
         return NS.ColorByClass(name, classFile)
+    end
+    if isWatch then
+        return "|cffe6b800" .. (name or "Unknown") .. "|r"
     end
     return "|cffff6666" .. (name or "Unknown") .. "|r"
 end
@@ -168,18 +189,22 @@ local function UpdateRowDisplay(row, sighting, expiredInCombat)
         return
     end
 
+    local isWatch = sighting.listType == NS.LIST_WATCH
+
     if expiredInCombat then
         row.nameText:SetText("|cff888888" .. (sighting.name or "") .. "|r")
         row.reasonText:SetText("|cff666666Expired (clears after combat)|r")
         row.timerText:SetText("|cff666666--|r")
         row.dot:SetColorTexture(0.45, 0.45, 0.45, 0.7)
+        SetFrameBackdropColors(row, 0.10, 0.10, 0.10, 0.78, 0.40, 0.40, 0.40, 0.65)
         return
     end
 
     local remaining = GetRemainingSeconds(sighting)
-    row.nameText:SetText(FormatTargetName(sighting.name, sighting.targetClass))
+    row.nameText:SetText(FormatTargetName(sighting.name, sighting.targetClass, isWatch))
 
-    local reason = (sighting.reason and sighting.reason ~= "") and sighting.reason or "Kill on Sight"
+    local defaultReason = isWatch and "Watch List" or "Kill on Sight"
+    local reason = (sighting.reason and sighting.reason ~= "") and sighting.reason or defaultReason
     local adder = sighting.addedBy and NS.ColorByClass and NS.ColorByClass(sighting.addedBy, sighting.addedByClass) or (sighting.addedBy or "")
     if adder ~= "" then
         row.reasonText:SetText(string.format("%s |cff999999(%s|cff999999)|r", reason, adder))
@@ -195,7 +220,20 @@ local function UpdateRowDisplay(row, sighting, expiredInCombat)
         row.timerText:SetTextColor(0.82, 0.84, 0.88)
     end
     row.timerText:SetText(string.format("%ds", remaining))
-    row.dot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
+
+    if isWatch then
+        SetFrameBackdropColors(row, 0.16, 0.13, 0.04, 0.88, 0.78, 0.60, 0.12, 0.80)
+        row.dot:SetColorTexture(0.95, 0.76, 0.12, 1.0)
+        if row.highlight then
+            row.highlight:SetColorTexture(0.95, 0.76, 0.12, 0.18)
+        end
+    else
+        SetFrameBackdropColors(row, 0.14, 0.05, 0.06, 0.85, 0.55, 0.18, 0.18, 0.70)
+        row.dot:SetColorTexture(0.95, 0.22, 0.22, 1.0)
+        if row.highlight then
+            row.highlight:SetColorTexture(0.95, 0.25, 0.25, 0.18)
+        end
+    end
 end
 
 local function UpdateCountdowns()
@@ -239,11 +277,13 @@ local function ShowRowTooltip(row)
     if not s or not GameTooltip then
         return
     end
+    local isWatch = s.listType == NS.LIST_WATCH
+    local badge = isWatch and "|cffe6b800Watch List|r" or "|cffff4444Kill on Sight|r"
     GameTooltip:SetOwner(row, "ANCHOR_LEFT")
     GameTooltip:ClearLines()
     GameTooltip:AddDoubleLine(
-        FormatTargetName(s.name, s.targetClass),
-        "|cffff4444Kill on Sight|r"
+        FormatTargetName(s.name, s.targetClass, isWatch),
+        badge
     )
     local reason = (s.reason and s.reason ~= "") and s.reason or "No reason given"
     GameTooltip:AddLine(reason, 1, 1, 1, true)
@@ -274,6 +314,7 @@ local function CreateSightingRow(parent, index)
     local highlight = row:CreateTexture(nil, "HIGHLIGHT")
     highlight:SetAllPoints(row)
     highlight:SetColorTexture(0.95, 0.25, 0.25, 0.18)
+    row.highlight = highlight
 
     local dot = row:CreateTexture(nil, "ARTWORK")
     dot:SetSize(7, 7)
@@ -314,6 +355,86 @@ local function CreateSightingRow(parent, index)
     return row
 end
 
+local function UpdateLockButtonVisuals()
+    if not sightingsFrame or not sightingsFrame.lockBtn then
+        return
+    end
+
+    local btn = sightingsFrame.lockBtn
+    local settings = GetSettingsSafe()
+    local isLocked = settings and settings.lockSightings == true
+
+    if isLocked then
+        if btn.hasLockIcon and btn.lockIcon then
+            if btn.lockLabel then
+                btn.lockLabel:Hide()
+            end
+            btn.lockIcon:Show()
+            if btn.lockIcon.SetVertexColor then
+                if btn.isHovered then
+                    btn.lockIcon:SetVertexColor(1.0, 0.92, 0.45)
+                else
+                    btn.lockIcon:SetVertexColor(0.95, 0.78, 0.28)
+                end
+            end
+            if not IsLockedDown() and btn.SetWidth then
+                btn:SetWidth(16)
+            end
+        else
+            if btn.lockIcon then
+                btn.lockIcon:Hide()
+            end
+            if btn.lockLabel then
+                btn.lockLabel:SetText("[Locked]")
+                if btn.isHovered then
+                    btn.lockLabel:SetTextColor(1.0, 0.90, 0.35)
+                else
+                    btn.lockLabel:SetTextColor(0.88, 0.74, 0.36)
+                end
+                btn.lockLabel:Show()
+            end
+            if not IsLockedDown() and btn.SetWidth then
+                btn:SetWidth(50)
+            end
+        end
+    else
+        if btn.lockIcon then
+            btn.lockIcon:Hide()
+        end
+        if btn.lockLabel then
+            btn.lockLabel:SetText("Lock Position")
+            if btn.isHovered then
+                btn.lockLabel:SetTextColor(1.0, 0.90, 0.35)
+            else
+                btn.lockLabel:SetTextColor(0.88, 0.74, 0.36)
+            end
+            btn.lockLabel:Show()
+        end
+        if not IsLockedDown() and btn.SetWidth then
+            btn:SetWidth(74)
+        end
+    end
+end
+
+local function ShowLockTooltip(btn)
+    if not GameTooltip then
+        return
+    end
+    local settings = GetSettingsSafe()
+    local isLocked = settings and settings.lockSightings == true
+    GameTooltip:SetOwner(btn, "ANCHOR_TOP")
+    GameTooltip:ClearLines()
+    if isLocked then
+        GameTooltip:SetText("Recent Sightings Locked", 1, 0.82, 0)
+        GameTooltip:AddLine("Click to unlock and drag the window.", 0.9, 0.9, 0.9)
+    else
+        GameTooltip:SetText("Lock Recent Sightings Position", 1, 0.82, 0)
+        GameTooltip:AddLine("Click to lock the window in place.", 0.9, 0.9, 0.9)
+    end
+    GameTooltip:AddLine("Use /gkos reset to restore default position.", 0.72, 0.72, 0.72)
+    GameTooltip:Show()
+end
+
 local function EnsureSightingsFrame()
     if sightingsFrame then
         return sightingsFrame
@@ -346,18 +467,6 @@ local function EnsureSightingsFrame()
     headerDivider:SetPoint("TOPRIGHT", sightingsFrame, "TOPRIGHT", -7, -HEADER_HEIGHT)
     headerDivider:SetHeight(1)
     headerDivider:SetColorTexture(0.88, 0.68, 0.18, 0.65)
-
-    local titleText = sightingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    titleText:SetPoint("LEFT", headerBg, "LEFT", 8, 0)
-    titleText:SetTextColor(1.0, 0.82, 0.0)
-    titleText:SetText("KoS Nearby (0)")
-    sightingsFrame.titleText = titleText
-
-    local hintText = sightingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    hintText:SetPoint("RIGHT", headerBg, "RIGHT", -22, 0)
-    hintText:SetTextColor(0.75, 0.68, 0.55)
-    hintText:SetText("Drag")
-    sightingsFrame.hintText = hintText
 
     -- Subtle hide button on header right
     local hideBtn = CreateFrame("Button", nil, sightingsFrame)
@@ -392,6 +501,82 @@ local function EnsureSightingsFrame()
         end
         Sightings:UpdateVisibility()
     end)
+
+    -- Clickable Lock Position / Lock icon control just left of hide button
+    local lockBtn = CreateFrame("Button", nil, sightingsFrame)
+    lockBtn:SetSize(74, 16)
+    lockBtn:SetPoint("RIGHT", hideBtn, "LEFT", -4, 0)
+    lockBtn.isHovered = false
+
+    local lockLabel = lockBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    lockLabel:SetPoint("RIGHT", lockBtn, "RIGHT", 0, 0)
+    lockLabel:SetJustifyH("RIGHT")
+    lockLabel:SetTextColor(0.88, 0.74, 0.36)
+    lockLabel:SetText("Lock Position")
+    lockBtn.lockLabel = lockLabel
+
+    local lockIcon = lockBtn:CreateTexture(nil, "ARTWORK")
+    lockIcon:SetSize(14, 14)
+    lockIcon:SetPoint("RIGHT", lockBtn, "RIGHT", 0, 0)
+    local hasLockIcon = false
+    if lockIcon.SetTexture then
+        local okTex, res = pcall(lockIcon.SetTexture, lockIcon, "Interface\\Buttons\\LockButton-Locked-Up")
+        if okTex and res ~= false then
+            hasLockIcon = true
+            if lockIcon.SetTexCoord then
+                pcall(lockIcon.SetTexCoord, lockIcon, 0.22, 0.78, 0.22, 0.78)
+            end
+        end
+    end
+    lockIcon:Hide()
+    lockBtn.lockIcon = lockIcon
+    lockBtn.hasLockIcon = hasLockIcon
+
+    lockBtn:SetScript("OnEnter", function(self)
+        self.isHovered = true
+        UpdateLockButtonVisuals()
+        ShowLockTooltip(self)
+    end)
+    lockBtn:SetScript("OnLeave", function(self)
+        self.isHovered = false
+        UpdateLockButtonVisuals()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+    lockBtn:SetScript("OnClick", function(self)
+        local settings = GetSettingsSafe()
+        if not settings then
+            return
+        end
+        settings.lockSightings = not (settings.lockSightings == true)
+        if settings.lockSightings and isDragging and sightingsFrame then
+            if not IsLockedDown() then
+                sightingsFrame:StopMovingOrSizing()
+                isDragging = false
+                SaveSightingsPosition()
+            else
+                pendingSecureUpdate = true
+            end
+        end
+        UpdateLockButtonVisuals()
+        if self.isHovered then
+            ShowLockTooltip(self)
+        end
+        if NS.FireCallback then
+            NS.FireCallback("SETTINGS_UPDATED")
+        end
+    end)
+    sightingsFrame.lockBtn = lockBtn
+
+    local titleText = sightingsFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    titleText:SetPoint("LEFT", headerBg, "LEFT", 8, 0)
+    titleText:SetPoint("RIGHT", lockBtn, "LEFT", -4, 0)
+    titleText:SetJustifyH("LEFT")
+    titleText:SetWordWrap(false)
+    titleText:SetTextColor(1.0, 0.82, 0.0)
+    titleText:SetText("KoS Nearby (0)")
+    sightingsFrame.titleText = titleText
 
     -- Empty placeholder text
     local emptyText = sightingsFrame:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -442,6 +627,7 @@ local function EnsureSightingsFrame()
         rows[i] = CreateSightingRow(sightingsFrame, i)
     end
 
+    UpdateLockButtonVisuals()
     RestoreSightingsPosition()
 
     return sightingsFrame
@@ -469,6 +655,7 @@ local function EnsureAlertFrame()
     topBar:SetPoint("TOPLEFT", alertFrame, "TOPLEFT", 14, -27)
     topBar:SetPoint("TOPRIGHT", alertFrame, "TOPRIGHT", -14, -27)
     topBar:SetColorTexture(0.95, 0.25, 0.22, 0.70)
+    alertFrame.topBar = topBar
 
     local headerText = alertFrame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     headerText:SetPoint("TOP", alertFrame, "TOP", 0, -11)
@@ -521,7 +708,10 @@ end
 
 function Sightings:UpdateVisibility()
     local settings = GetSettingsSafe()
-    local shouldShow = (settings and settings.showRecentSightings == true) and IsOpenWorld()
+    local list = (NS.Detector and NS.Detector.GetRecentSightings) and NS.Detector:GetRecentSightings() or {}
+    local shouldShow = (settings and settings.showRecentSightings == true)
+        and IsOpenWorld()
+        and ((not settings.autoHideSightingsEmpty) or (#list > 0))
     local isLocked = settings and settings.lockSightings == true
 
     if not shouldShow and not sightingsFrame then
@@ -529,10 +719,7 @@ function Sightings:UpdateVisibility()
     end
 
     if IsLockedDown() then
-        -- Update non-secure hint text immediately (safe in combat)
-        if sightingsFrame and sightingsFrame.hintText then
-            sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
-        end
+        UpdateLockButtonVisuals()
         pendingSecureUpdate = true
         return
     end
@@ -547,9 +734,7 @@ function Sightings:UpdateVisibility()
         return
     end
 
-    if sightingsFrame.hintText then
-        sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
-    end
+    UpdateLockButtonVisuals()
 
     if shouldShow then
         if isLocked and isDragging then
@@ -557,7 +742,9 @@ function Sightings:UpdateVisibility()
             isDragging = false
             SaveSightingsPosition()
         end
-        self:Refresh()
+        inVisibilityUpdate = true
+        pcall(self.Refresh, self)
+        inVisibilityUpdate = false
         sightingsFrame:Show()
     else
         if isDragging then
@@ -570,22 +757,44 @@ function Sightings:UpdateVisibility()
 end
 
 function Sightings:Refresh()
+    local settings = GetSettingsSafe()
+    local list = (NS.Detector and NS.Detector.GetRecentSightings) and NS.Detector:GetRecentSightings() or {}
+
+    if not inVisibilityUpdate and settings and settings.autoHideSightingsEmpty and settings.showRecentSightings == true and IsOpenWorld() then
+        if #list > 0 and (not sightingsFrame or not sightingsFrame:IsShown()) then
+            self:UpdateVisibility()
+            if not IsLockedDown() then
+                return
+            end
+        elseif #list == 0 and sightingsFrame and sightingsFrame:IsShown() then
+            self:UpdateVisibility()
+            if not IsLockedDown() then
+                return
+            end
+        end
+    end
+
     if not sightingsFrame then
         return
     end
 
-    local settings = GetSettingsSafe()
-    local isLocked = settings and settings.lockSightings == true
-    if sightingsFrame.hintText then
-        sightingsFrame.hintText:SetText(isLocked and "Locked" or "Drag")
-    end
+    UpdateLockButtonVisuals()
 
-    local list = (NS.Detector and NS.Detector.GetRecentSightings) and NS.Detector:GetRecentSightings() or {}
     local totalCount = #list
     local displayCount = math.min(totalCount, MAX_ROWS)
 
     -- Always update header count immediately (non-secure FontString)
-    sightingsFrame.titleText:SetText(string.format("KoS Nearby (%d)", totalCount))
+    if settings and settings.showWatchedInSightings == true then
+        sightingsFrame.titleText:SetText(string.format("Recent Sightings (%d)", totalCount))
+        if sightingsFrame.emptyText then
+            sightingsFrame.emptyText:SetText("No KoS or watched players nearby.")
+        end
+    else
+        sightingsFrame.titleText:SetText(string.format("KoS Nearby (%d)", totalCount))
+        if sightingsFrame.emptyText then
+            sightingsFrame.emptyText:SetText("No KoS enemies detected nearby.")
+        end
+    end
 
     if IsLockedDown() then
         -- NEVER modify secure row visibility, macrotext attributes, or frame geometry in combat!
@@ -641,6 +850,34 @@ function Sightings:Refresh()
     end
 end
 
+function Sightings:ResetPosition()
+    local settings = GetSettingsSafe()
+    if settings then
+        settings.sightingsPos = nil
+    end
+
+    if IsLockedDown() then
+        pendingPositionReset = true
+        pendingSecureUpdate = true
+        if NS.Print then
+            NS.Print("Recent Sightings position will reset when combat ends.")
+        end
+        return
+    end
+
+    pendingPositionReset = false
+    if isDragging and sightingsFrame then
+        sightingsFrame:StopMovingOrSizing()
+        isDragging = false
+    end
+    if sightingsFrame then
+        RestoreSightingsPosition()
+    end
+    if NS.Print then
+        NS.Print("Recent Sightings window position reset to default.")
+    end
+end
+
 function Sightings:ShowAlert(entry, isTest)
     if not entry then
         return
@@ -650,16 +887,34 @@ function Sightings:ShowAlert(entry, isTest)
     end
 
     local f = EnsureAlertFrame()
+    local isWatch = entry.listType == NS.LIST_WATCH
 
-    if isTest then
-        f.headerText:SetText("|cffffd100TEST:|r |cffff4444GUILD KoS DETECTED|r")
+    if isWatch then
+        if isTest then
+            f.headerText:SetText("|cffffd100TEST:|r |cffe6b800WATCH LIST DETECTED|r")
+        else
+            f.headerText:SetText("|cffe6b800WATCH LIST DETECTED|r")
+        end
+        SetFrameBackdropColors(f, 0.16, 0.12, 0.03, 0.95, 0.95, 0.78, 0.22, 1.0)
+        if f.topBar then
+            f.topBar:SetColorTexture(0.92, 0.72, 0.16, 0.75)
+        end
     else
-        f.headerText:SetText("|cffff4444GUILD KoS DETECTED|r")
+        if isTest then
+            f.headerText:SetText("|cffffd100TEST:|r |cffff4444GUILD KoS DETECTED|r")
+        else
+            f.headerText:SetText("|cffff4444GUILD KoS DETECTED|r")
+        end
+        SetFrameBackdropColors(f, 0.16, 0.03, 0.04, 0.95, 0.95, 0.72, 0.18, 1.0)
+        if f.topBar then
+            f.topBar:SetColorTexture(0.95, 0.25, 0.22, 0.70)
+        end
     end
 
     f.nameText:SetText(FormatAlertTargetName(entry.name or "Unknown", entry.targetClass))
 
-    local reason = (entry.reason and entry.reason ~= "") and entry.reason or "Kill on Sight"
+    local defaultReason = isWatch and "Watch List" or "Kill on Sight"
+    local reason = (entry.reason and entry.reason ~= "") and entry.reason or defaultReason
     local adder = (entry.addedBy and entry.addedBy ~= "") and entry.addedBy or "Unknown"
     local adderColored = NS.ColorByClass and NS.ColorByClass(adder, entry.addedByClass) or adder
     f.detailText:SetText(string.format("%s (%s)", reason, adderColored))
@@ -702,7 +957,15 @@ function Sightings:Init()
             if isDragging and sightingsFrame and not IsLockedDown() then
                 sightingsFrame:StopMovingOrSizing()
                 isDragging = false
-                SaveSightingsPosition()
+                if not pendingPositionReset then
+                    SaveSightingsPosition()
+                end
+            end
+            if pendingPositionReset and not IsLockedDown() then
+                pendingPositionReset = false
+                if sightingsFrame then
+                    RestoreSightingsPosition()
+                end
             end
             if pendingSecureUpdate then
                 pendingSecureUpdate = false

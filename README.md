@@ -17,17 +17,20 @@ Install **Guild Kill On Sight List (GuildKoS)** directly from CurseForge or the 
 
 ## Features
 
-- **Guild-Shared KoS & Watch Lists**: Maintain separate **Kill on Sight** (enemy faction) and **Watch List** (any faction) rosters scoped per realm and guild.
-- **Open-World Only Live Tracking**: Live detection, alerts, tooltips, Recent Sightings, and kill tracking operate strictly in the open world — automatically pausing in battlegrounds, arenas, dungeons, and raids while UI management and background guild sync continue to work. Detection uses safe nameplate, target, mouseover, party/raid target, and tooltip scanning (zero combat-log `CLEU` dependency) for full WoW Forever 16001 compatibility.
+- **Guild-Shared KoS & Watch Lists**: Maintain separate **Kill on Sight** (enemy faction) and **Watch List** (any faction) rosters scoped per realm and guild, with quick search and list sorting (**Newest**, **Name**, **Kills**).
+- **Open-World Live Tracking & Everywhere Group Alerts**: Live detection, alerts, tooltips, Recent Sightings, and kill tracking operate strictly in the open world — automatically pausing in battlegrounds, arenas, dungeons, and raids while UI management and background guild sync continue to work. Detection uses safe nameplate, target, mouseover, party/raid target, and tooltip scanning (zero combat-log `CLEU` dependency) for full WoW Forever 16001 compatibility.
+- **Party/Raid Watch List Notifications (Runs Everywhere)**: Automatically prints a quiet chat notice when a party or raid member is on your guild Watch List — active in open world, dungeons, raids, and battlegrounds (default ON, toggleable in Settings).
 - **Full Two-Part Name Support**: Handles `Firstname Lastname` names cleanly across slash commands, tooltips, live detection, click-to-target macros, and guild sync.
 - **Tooltip Tagging**: Hovering over listed players displays `Kill on Sight:` (red) or `Watched:` (dark yellow) along with the reason and class-colored guild member who added them.
-- **KoS Detection Alerts & Rate Limiting**:
-  - KoS detections display a non-blocking alert banner and optional sound (default ON), strictly limited to **once per 5 minutes per player** and **once per 1 minute overall**.
-  - Watched players never trigger UI alert banners or Recent Sightings; an optional subtle watch sound can be enabled in Settings (default OFF).
-- **Recent Sightings Window (Optional)**: Off by default. When enabled, shows nearby KoS players for 30 seconds with click-to-target buttons safe under combat lockdown.
+- **KoS & Watch Detection Alerts, Sounds & Sanctuary Mute**:
+  - **KoS alerts** display a red non-blocking alert banner and optional sound (default ON), strictly rate-limited to **once per 5 minutes per player** and **once per 1 minute overall**.
+  - **Watch List detection alerts** (default OFF) can optionally display an amber alert banner and/or sound, with a sub-option to include same-faction Watch List players.
+  - **Sanctuary / Neutral City Mute**: Independently mute KoS or Watch List alerts in sanctuaries and neutral hubs (Gadgetzan, Booty Bay, Everlook, Ratchet, Shattrath, Dalaran, etc.).
+  - **Custom Sound & Channel Selectors**: Pick separate alert sounds and audio channels (`Master`, `SFX`, `Dialog`, `Ambience`) for KoS and Watch List alerts from curated built-in Blizzard sounds with inline preview buttons — plus automatic optional `LibSharedMedia-3.0` sound support when installed (zero required dependencies).
+- **Recent Sightings Window (Optional)**: Off by default. Shows nearby KoS players (and optionally Watch List players, with an optional same-faction sub-toggle) for 30 seconds with combat-safe click-to-target buttons, an **on-frame Lock Position toggle**, optional **auto-hide when empty** (combat-safe), and `/gkos reset` to restore its default position.
 - **Guild Kill Announcements**: When guild members directly kill a listed KoS target, kills are broadcast silently over addon channels, grouped for up to 5 guildmates, throttled to at most once every 5 seconds per victim, and printed cleanly to your chat frame.
 - **Expandable KoS Kill History**: Click any Kill on Sight row to expand its recorded guild kill log (storing up to the latest 25 kills alongside the total guild kill count), showing timestamps, class-colored killers, and zone — persisted across sessions and synced across the guild.
-- **Classic Native UI & Minimap Button**: Click the circular minimap button (left-click to toggle, right-click for Settings, drag to reposition) to search, add, edit, remove, and configure options.
+- **Resizable Fluid Stretch UI & Minimap Button**: Drag the bottom-right resize grip to resize the main window smoothly (with saved dimensions and responsive layout reflow). Click the circular minimap button (left-click to toggle, right-click for Settings, drag to reposition) to search, sort, add, edit, remove, and configure options.
 
 ## Slash Commands
 
@@ -39,6 +42,7 @@ Install **Guild Kill On Sight List (GuildKoS)** directly from CurseForge or the 
 | `/gkos add <Firstname Lastname>` | Add a player by name to Kill on Sight (no faction check required) |
 | `/gkos watch` | Add your current player target (**any faction**) to the Watch List |
 | `/gkos watch <Firstname Lastname>` | Add a player by name to the Watch List |
+| `/gkos reset` | Reset Recent Sightings window position to default |
 
 ## Permissions
 

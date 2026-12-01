@@ -10,6 +10,29 @@ local function PrintHelp()
     NS.Print("  |cffffd100/gkos add <Firstname Lastname>|r - Add a player by name to Kill on Sight")
     NS.Print("  |cffffd100/gkos watch|r - Add your current player target (any faction) to Watch List")
     NS.Print("  |cffffd100/gkos watch <Firstname Lastname>|r - Add a player by name to Watch List")
+    NS.Print("  |cffffd100/gkos reset|r - Reset Recent Sightings window position")
+end
+
+local function SafeUnitBool(fn, ...)
+    if type(fn) ~= "function" then
+        return false
+    end
+    local ok, result = pcall(fn, ...)
+    if not ok or NS.IsSecretValue(result) then
+        return false
+    end
+    return result == true or result == 1
+end
+
+local function SafeUnitClass(unit)
+    if type(UnitClass) ~= "function" then
+        return nil
+    end
+    local ok, _, classFile = pcall(UnitClass, unit)
+    if not ok or type(classFile) ~= "string" or NS.IsSecretValue(classFile) then
+        return nil
+    end
+    return classFile
 end
 
 local function OpenPopup(listType, name, classFile)
@@ -37,19 +60,16 @@ local function HandleAdd(arg)
     end
 
     -- Target-based add: must exist, be a player, and be enemy faction (not friendly)
-    if not UnitExists("target") then
+    if not SafeUnitBool(UnitExists, "target") then
         NS.Print("No target selected. Target an enemy player or use: /gkos add <Firstname Lastname>")
         return
     end
-    if not UnitIsPlayer("target") then
+    if not SafeUnitBool(UnitIsPlayer, "target") then
         NS.Print("Your target must be a player to add to Kill on Sight.")
         return
     end
 
-    local playerFaction = UnitFactionGroup("player")
-    local targetFaction = UnitFactionGroup("target")
-    local isFriendly = UnitIsFriend("player", "target")
-    if isFriendly or not targetFaction or not playerFaction or targetFaction == playerFaction then
+    if NS.IsUnitSameFaction("target") ~= false then
         NS.Print("Kill on Sight targets must be enemy faction players. Use /gkos watch for same-faction players.")
         return
     end
@@ -59,7 +79,7 @@ local function HandleAdd(arg)
         NS.Print("Could not read target's name.")
         return
     end
-    local _, targetClass = UnitClass("target")
+    local targetClass = SafeUnitClass("target")
     OpenPopup(NS.LIST_KOS, targetName, targetClass)
 end
 
@@ -80,11 +100,11 @@ local function HandleWatch(arg)
     end
 
     -- Target-based watch: must exist and be a player (any faction allowed)
-    if not UnitExists("target") then
+    if not SafeUnitBool(UnitExists, "target") then
         NS.Print("No target selected. Target a player or use: /gkos watch <Firstname Lastname>")
         return
     end
-    if not UnitIsPlayer("target") then
+    if not SafeUnitBool(UnitIsPlayer, "target") then
         NS.Print("Your target must be a player to add to the Watch List.")
         return
     end
@@ -94,8 +114,22 @@ local function HandleWatch(arg)
         NS.Print("Could not read target's name.")
         return
     end
-    local _, targetClass = UnitClass("target")
+    local targetClass = SafeUnitClass("target")
     OpenPopup(NS.LIST_WATCH, targetName, targetClass)
+end
+
+local function HandleReset()
+    if NS.DB and NS.DB.GetSettings then
+        local settings = NS.DB:GetSettings()
+        if settings then
+            settings.sightingsPos = nil
+        end
+    end
+    if NS.Sightings and NS.Sightings.ResetPosition then
+        NS.Sightings:ResetPosition()
+    else
+        NS.Print("Recent Sightings window position reset to default.")
+    end
 end
 
 local function HandleSlashCommand(msg)
@@ -117,6 +151,8 @@ local function HandleSlashCommand(msg)
         HandleAdd(rest)
     elseif cmd == "watch" then
         HandleWatch(rest)
+    elseif cmd == "reset" then
+        HandleReset()
     else
         NS.Print("Unknown command '" .. cmd .. "'. Type |cffffd100/gkos help|r for available commands.")
     end

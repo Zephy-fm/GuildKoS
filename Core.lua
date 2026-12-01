@@ -34,6 +34,53 @@ NS.KILL_AGGREGATE_WINDOW = 1.2
 NS.KILL_MAX_NAMES = 5
 NS.MAX_KILL_HISTORY = 25
 NS.KILL_HISTORY_DEDUP_WINDOW = 10
+NS.SOUND_CHANNELS = { "Master", "SFX", "Dialog", "Ambience" }
+
+local VALID_SOUND_CHANNELS = {
+    Master = true,
+    SFX = true,
+    Dialog = true,
+    Ambience = true,
+}
+
+local BUILTIN_SOUND_DEFS = {
+    { name = "Alarm Clock 2", kitKey = "ALARM_CLOCK_WARNING_2", fallback = 12889 },
+    { name = "Alarm Clock 3", kitKey = "ALARM_CLOCK_WARNING_3", fallback = 12867 },
+    { name = "Auction Open", kitKey = "AUCTION_WINDOW_OPEN", fallback = 5274 },
+    { name = "BNet Toast", kitKey = "UI_BNET_TOAST", fallback = 18019 },
+    { name = "Group Invite", kitKey = "IG_PLAYER_INVITE", fallback = 880 },
+    { name = "Level Up", kitKey = "LEVEL_UP", fallback = 888 },
+    { name = "Map Ping", kitKey = "MAP_PING", fallback = 3175 },
+    { name = "PvP Enter Queue", kitKey = "PVP_ENTER_QUEUE", fallback = 8458 },
+    { name = "PvP Queue Ready", kitKey = "PVP_THROUGH_QUEUE", fallback = 8459 },
+    { name = "Quest Complete", kitKey = "IG_QUEST_LIST_COMPLETE", fallback = 878 },
+    { name = "Raid Warning", kitKey = "RAID_WARNING", fallback = 8959 },
+    { name = "Ready Check", kitKey = "READY_CHECK", fallback = 8960 },
+    { name = "Whisper Alert", kitKey = "TELL_MESSAGE", fallback = 3081 },
+}
+
+local BUILTIN_SOUND_BY_NAME = {}
+for i = 1, #BUILTIN_SOUND_DEFS do
+    local def = BUILTIN_SOUND_DEFS[i]
+    BUILTIN_SOUND_BY_NAME[def.name] = def
+end
+
+local NEUTRAL_SANCTUARY_HUBS = {
+    ["gadgetzan"] = true,
+    ["booty bay"] = true,
+    ["everlook"] = true,
+    ["ratchet"] = true,
+    ["steamwheedle port"] = true,
+    ["light's hope chapel"] = true,
+    ["cenarion hold"] = true,
+    ["marshal's refuge"] = true,
+    ["thorium point"] = true,
+    ["area 52"] = true,
+    ["mudsprocket"] = true,
+    ["shattrath city"] = true,
+    ["dalaran"] = true,
+    ["moonglade"] = true,
+}
 
 -- Safely check for WoW 16001+ secret values
 local function IsSecretValue(value)
@@ -144,7 +191,13 @@ end
 -- Return current player's normalized name and class file token
 function NS.GetPlayerInfo()
     local playerName = NS.GetUnitNameNormalized("player") or ""
-    local _, classFile = UnitClass("player")
+    local classFile = nil
+    if type(UnitClass) == "function" then
+        local ok, _, cls = pcall(UnitClass, "player")
+        if ok and type(cls) == "string" and not IsSecretValue(cls) then
+            classFile = cls
+        end
+    end
     return playerName, classFile
 end
 
@@ -263,6 +316,260 @@ function NS.IsInOpenWorld()
         end
     end
     return true
+end
+
+local function ResolveBuiltInSoundId(def)
+    if type(SOUNDKIT) == "table" and def and def.kitKey then
+        local id = SOUNDKIT[def.kitKey]
+        if type(id) == "number" then
+            return id
+        end
+    end
+    return def and def.fallback or 8959
+end
+
+local function GetSharedMedia()
+    if not LibStub then
+        return nil
+    end
+    local ok, lsm = pcall(LibStub, "LibSharedMedia-3.0", true)
+    if ok and type(lsm) == "table" then
+        return lsm
+    end
+    if type(LibStub) == "table" and type(LibStub.GetLibrary) == "function" then
+        local ok2, lsm2 = pcall(LibStub.GetLibrary, LibStub, "LibSharedMedia-3.0", true)
+        if ok2 and type(lsm2) == "table" then
+            return lsm2
+        end
+    end
+    return nil
+end
+
+local function CompareSoundsByName(a, b)
+    local la = string.lower(a.name or "")
+    local lb = string.lower(b.name or "")
+    if la ~= lb then
+        return la < lb
+    end
+    return (a.name or "") < (b.name or "")
+end
+
+-- Return list of available sounds: built-in Blizzard sounds (A-Z), then optional LibSharedMedia-3.0 sounds (A-Z)
+function NS.GetAvailableSounds()
+    local sounds = {}
+    local seen = {}
+
+    for i = 1, #BUILTIN_SOUND_DEFS do
+        local def = BUILTIN_SOUND_DEFS[i]
+        sounds[#sounds + 1] = {
+            name = def.name,
+            kind = "kit",
+            value = ResolveBuiltInSoundId(def),
+            source = "Blizzard",
+        }
+        seen[def.name] = true
+    end
+    table.sort(sounds, CompareSoundsByName)
+
+    local lsm = GetSharedMedia()
+    if lsm then
+        local sharedSounds = {}
+        local usedHash = false
+
+        if type(lsm.HashTable) == "function" then
+            local okHash, hash = pcall(lsm.HashTable, lsm, "sound")
+            if okHash and type(hash) == "table" then
+                usedHash = true
+                for name, val in pairs(hash) do
+                    if type(name) == "string" and name ~= "" and not IsSecretValue(name) and not seen[name]
+                        and val ~= nil and not IsSecretValue(val) then
+                        if type(val) == "number" then
+                            sharedSounds[#sharedSounds + 1] = {
+                                name = name,
+                                kind = "kit",
+                                value = val,
+                                source = "SharedMedia",
+                            }
+                            seen[name] = true
+                        elseif type(val) == "string" and val ~= "" then
+                            sharedSounds[#sharedSounds + 1] = {
+                                name = name,
+                                kind = "file",
+                                value = val,
+                                source = "SharedMedia",
+                            }
+                            seen[name] = true
+                        end
+                    end
+                end
+            end
+        end
+
+        if not usedHash and type(lsm.List) == "function" and type(lsm.Fetch) == "function" then
+            local okList, list = pcall(lsm.List, lsm, "sound")
+            if okList and type(list) == "table" then
+                for i = 1, #list do
+                    local name = list[i]
+                    if type(name) == "string" and name ~= "" and not IsSecretValue(name) and not seen[name] then
+                        local okFetch, val = pcall(lsm.Fetch, lsm, "sound", name, true)
+                        if okFetch and val ~= nil and not IsSecretValue(val) then
+                            if type(val) == "number" then
+                                sharedSounds[#sharedSounds + 1] = {
+                                    name = name,
+                                    kind = "kit",
+                                    value = val,
+                                    source = "SharedMedia",
+                                }
+                                seen[name] = true
+                            elseif type(val) == "string" and val ~= "" then
+                                sharedSounds[#sharedSounds + 1] = {
+                                    name = name,
+                                    kind = "file",
+                                    value = val,
+                                    source = "SharedMedia",
+                                }
+                                seen[name] = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        table.sort(sharedSounds, CompareSoundsByName)
+        for i = 1, #sharedSounds do
+            sounds[#sounds + 1] = sharedSounds[i]
+        end
+    end
+
+    return sounds
+end
+
+-- Play a configured built-in or optional LibSharedMedia-3.0 sound on a validated channel
+function NS.PlayConfiguredSound(soundName, channel)
+    local ch = "Master"
+    if type(channel) == "string" and not IsSecretValue(channel) and VALID_SOUND_CHANNELS[channel] then
+        ch = channel
+    end
+
+    if type(soundName) == "string" and soundName ~= "" and not IsSecretValue(soundName) then
+        local builtIn = BUILTIN_SOUND_BY_NAME[soundName]
+        if builtIn then
+            local soundId = ResolveBuiltInSoundId(builtIn)
+            if type(PlaySound) == "function" then
+                local ok = pcall(PlaySound, soundId, ch)
+                return ok == true
+            end
+            return false
+        end
+
+        local lsm = GetSharedMedia()
+        if lsm and type(lsm.Fetch) == "function" then
+            local okFetch, mediaVal = pcall(lsm.Fetch, lsm, "sound", soundName, true)
+            if okFetch and mediaVal ~= nil and not IsSecretValue(mediaVal) then
+                if type(mediaVal) == "number" then
+                    if type(PlaySound) == "function" then
+                        local ok = pcall(PlaySound, mediaVal, ch)
+                        return ok == true
+                    end
+                    return false
+                elseif type(mediaVal) == "string" and mediaVal ~= "" then
+                    if type(PlaySoundFile) == "function" then
+                        local ok = pcall(PlaySoundFile, mediaVal, ch)
+                        return ok == true
+                    end
+                    return false
+                end
+            end
+        end
+    end
+
+    local fallbackId = ResolveBuiltInSoundId(BUILTIN_SOUND_BY_NAME["Raid Warning"])
+    if type(PlaySound) == "function" then
+        local ok = pcall(PlaySound, fallbackId, ch)
+        return ok == true
+    end
+    return false
+end
+
+local function MatchesNeutralHubText(fn)
+    if type(fn) ~= "function" then
+        return false
+    end
+    local ok, text = pcall(fn)
+    if not ok or type(text) ~= "string" or IsSecretValue(text) then
+        return false
+    end
+    local cleaned = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if cleaned == "" then
+        return false
+    end
+    return NEUTRAL_SANCTUARY_HUBS[string.lower(cleaned)] == true
+end
+
+-- Return true if the player is in a sanctuary zone or known neutral hub
+function NS.IsInSanctuaryOrNeutralHub()
+    if type(GetZonePVPInfo) == "function" then
+        local ok, pvpType = pcall(GetZonePVPInfo)
+        if ok and type(pvpType) == "string" and not IsSecretValue(pvpType) then
+            if string.lower(pvpType) == "sanctuary" then
+                return true
+            end
+        end
+    elseif C_PvP and type(C_PvP.GetZonePVPInfo) == "function" then
+        local ok, pvpType = pcall(C_PvP.GetZonePVPInfo)
+        if ok and type(pvpType) == "string" and not IsSecretValue(pvpType) then
+            if string.lower(pvpType) == "sanctuary" then
+                return true
+            end
+        end
+    end
+
+    if MatchesNeutralHubText(GetSubZoneText)
+        or MatchesNeutralHubText(GetMinimapZoneText)
+        or MatchesNeutralHubText(GetZoneText) then
+        return true
+    end
+
+    return false
+end
+
+-- Determine whether a unit belongs to the player's faction: true (same), false (enemy), nil (indeterminate)
+function NS.IsUnitSameFaction(unit)
+    if type(unit) ~= "string" or unit == "" then
+        return nil
+    end
+    if type(UnitExists) ~= "function" then
+        return nil
+    end
+    local okExists, exists = pcall(UnitExists, unit)
+    if not okExists or IsSecretValue(exists) or not exists then
+        return nil
+    end
+
+    local friendResult = nil
+    if type(UnitIsFriend) == "function" then
+        local okFriend, isFriend = pcall(UnitIsFriend, "player", unit)
+        if okFriend and not IsSecretValue(isFriend) then
+            if isFriend == true or isFriend == 1 then
+                return true
+            elseif isFriend == false then
+                friendResult = false
+            end
+        end
+    end
+
+    if type(UnitFactionGroup) == "function" then
+        local okPlayer, playerFaction = pcall(UnitFactionGroup, "player")
+        local okUnit, unitFaction = pcall(UnitFactionGroup, unit)
+        if okPlayer and okUnit
+            and type(playerFaction) == "string" and playerFaction ~= "" and not IsSecretValue(playerFaction)
+            and type(unitFaction) == "string" and unitFaction ~= "" and not IsSecretValue(unitFaction) then
+            return playerFaction == unitFaction
+        end
+    end
+
+    return friendResult
 end
 
 -- Check whether the local player is a guild leader or officer

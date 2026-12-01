@@ -3,11 +3,15 @@ local addonName, NS = ...
 NS.UI = {}
 local UI = NS.UI
 
-local WINDOW_WIDTH = 584
-local WINDOW_HEIGHT = 408
-local SIDEBAR_WIDTH = 142
+local MIN_WINDOW_WIDTH = 584
+local MIN_WINDOW_HEIGHT = 408
+local MAX_WINDOW_WIDTH = 1100
+local MAX_WINDOW_HEIGHT = 820
+local SIDEBAR_WIDTH = 138
 local ROW_HEIGHT = 50
 local ROW_SPACING = 3
+local DROPDOWN_ROW_HEIGHT = 22
+local STICKY_BAR_HEIGHT = 56
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
 
@@ -25,6 +29,15 @@ local INSET_BACKDROP = {
     tile = true,
     tileSize = 16,
     edgeSize = 12,
+    insets = { left = 3, right = 3, top = 3, bottom = 3 },
+}
+
+local SECTION_BACKDROP = {
+    bgFile = "Interface\\Buttons\\WHITE8X8",
+    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+    tile = true,
+    tileSize = 16,
+    edgeSize = 10,
     insets = { left = 3, right = 3, top = 3, bottom = 3 },
 }
 
@@ -46,6 +59,21 @@ local HISTORY_BACKDROP = {
     insets = { left = 3, right = 3, top = 3, bottom = 3 },
 }
 
+local DROPDOWN_BACKDROP = {
+    bgFile = "Interface\\Buttons\\WHITE8X8",
+    edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+    tile = true,
+    tileSize = 16,
+    edgeSize = 12,
+    insets = { left = 3, right = 3, top = 3, bottom = 3 },
+}
+
+local FALLBACK_CHANNELS = { "Master", "SFX", "Dialog", "Ambience" }
+local FALLBACK_SOUNDS = {
+    { name = "Map Ping", kind = "kit", value = 3175, source = "Blizzard" },
+    { name = "Raid Warning", kind = "kit", value = 8959, source = "Blizzard" },
+}
+
 local mainFrame = nil
 local initialized = false
 local activeTab = "kos" -- "kos", "watch", "settings", "commands"
@@ -55,7 +83,47 @@ local rowPool = {}
 local historyPool = {}
 local expandedKeys = {}
 local settingCheckboxes = {}
+local isUpdatingLayout = false
+
+-- Custom zero-taint dropdown state
+local dropdownMenu = nil
+local dropdownDismissCatcher = nil
+local dropdownScrollFrame = nil
+local dropdownScrollChild = nil
+local dropdownRowPool = {}
+local activeDropdownOwner = nil
+local activeDropdownConfig = nil
+
+-- Forward declarations
 local RefreshListView
+local RefreshSettingsView
+local UpdateFluidLayout
+local CloseActiveDropdown
+
+local function IsSecret(value)
+    return NS.IsSecretValue and NS.IsSecretValue(value) or false
+end
+
+local function SafeCall(fn, ...)
+    if type(fn) ~= "function" then
+        return false
+    end
+    return pcall(fn, ...)
+end
+
+local function ClampNumber(val, minVal, maxVal)
+    local n = tonumber(val)
+    if not n then
+        return minVal
+    end
+    if n < minVal then
+        return minVal
+    end
+    if n > maxVal then
+        return maxVal
+    end
+    return n
+end
 
 local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     if target and target.SetBackdrop then
@@ -95,6 +163,29 @@ local function GetSettingsSafe()
     return nil
 end
 
+local function GetChannelsList()
+    if type(NS.SOUND_CHANNELS) == "table" and #NS.SOUND_CHANNELS > 0 then
+        return NS.SOUND_CHANNELS
+    end
+    return FALLBACK_CHANNELS
+end
+
+local function GetSoundsList()
+    if type(NS.GetAvailableSounds) == "function" then
+        local ok, list = pcall(NS.GetAvailableSounds)
+        if ok and type(list) == "table" and #list > 0 then
+            return list
+        end
+    end
+    return FALLBACK_SOUNDS
+end
+
+local function PlaySoundPreview(soundName, channel)
+    if type(NS.PlayConfiguredSound) == "function" then
+        pcall(NS.PlayConfiguredSound, soundName, channel)
+    end
+end
+
 local function ReadSyncStatus()
     if not (NS.Comm and NS.Comm.GetSyncStatus) then
         return 0, nil
@@ -129,6 +220,20 @@ local function GetEntryKillHistory(entry)
     local history = (type(entry.killHistory) == "table") and entry.killHistory or {}
     local totalCount = tonumber(entry.killCount) or #history
     return history, totalCount
+end
+
+local function GetEntryKillCount(entry)
+    if not entry then
+        return 0
+    end
+    local count = tonumber(entry.killCount)
+    if count then
+        return count
+    end
+    if type(entry.killHistory) == "table" then
+        return #entry.killHistory
+    end
+    return 0
 end
 
 local function FormatKillerList(killers)
@@ -183,17 +288,28 @@ local function FormatKillRecordLine(rec)
     return killersStr .. zoneStr
 end
 
-local function MeasureLineHeight(line, text, lineWidth)
+local function MeasureLineHeight(line, text, lineWidth, lineStep)
+    local step = lineStep or 14
     line:SetWidth(lineWidth)
     line:SetText(text)
     local measured = (line.GetStringHeight and line:GetStringHeight()) or 0
     if measured and measured > 0 then
-        return math.max(14, math.ceil(measured))
+        return math.max(step, math.ceil(measured))
     end
     local plain = (text or ""):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-    local charsPerLine = math.max(24, math.floor(lineWidth / 5.5))
-    local wrappedLines = math.max(1, math.ceil(#plain / charsPerLine))
-    return wrappedLines * 14
+    local charsPerLine = math.max(20, math.floor(lineWidth / 5.6))
+    local totalLines = 0
+    local startPos = 1
+    while true do
+        local nl = string.find(plain, "\n", startPos, true)
+        local segment = nl and string.sub(plain, startPos, nl - 1) or string.sub(plain, startPos)
+        totalLines = totalLines + math.max(1, math.ceil(#segment / charsPerLine))
+        if not nl then
+            break
+        end
+        startPos = nl + 1
+    end
+    return math.max(step, totalLines * step)
 end
 
 local function SaveMainPosition()
@@ -229,33 +345,93 @@ local function RestoreMainPosition()
     end
 end
 
+local function SaveMainSize()
+    if not mainFrame or not mainFrame.GetWidth or not mainFrame.GetHeight then
+        return
+    end
+    local settings = GetSettingsSafe()
+    if not settings then
+        return
+    end
+    local w = mainFrame:GetWidth()
+    local h = mainFrame:GetHeight()
+    if w and h and w > 0 and h > 0 then
+        settings.mainFrameSize = {
+            width = math.floor(ClampNumber(w, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH) + 0.5),
+            height = math.floor(ClampNumber(h, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT) + 0.5),
+        }
+    end
+end
+
+local function RestoreMainSize()
+    if not mainFrame then
+        return
+    end
+    local settings = GetSettingsSafe()
+    local saved = settings and settings.mainFrameSize
+    local w = MIN_WINDOW_WIDTH
+    local h = MIN_WINDOW_HEIGHT
+    if type(saved) == "table" then
+        if saved.width then
+            w = ClampNumber(saved.width, MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+        end
+        if saved.height then
+            h = ClampNumber(saved.height, MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+        end
+    end
+    mainFrame:SetSize(w, h)
+end
+
 local function GetValidTargetPrefill(listType)
-    if not (UnitExists and UnitExists("target") and UnitIsPlayer and UnitIsPlayer("target")) then
+    local okExists, exists = SafeCall(UnitExists, "target")
+    if not okExists or IsSecret(exists) or not exists then
         return nil, nil
     end
-    if UnitIsUnit and UnitIsUnit("target", "player") then
+    local okPlayer, isPlayer = SafeCall(UnitIsPlayer, "target")
+    if not okPlayer or IsSecret(isPlayer) or not isPlayer then
         return nil, nil
     end
+    local okSelf, isSelf = SafeCall(UnitIsUnit, "target", "player")
+    if okSelf and not IsSecret(isSelf) and isSelf then
+        return nil, nil
+    end
+
     if listType == NS.LIST_KOS then
-        local myFaction = UnitFactionGroup and UnitFactionGroup("player")
-        local targetFaction = UnitFactionGroup and UnitFactionGroup("target")
-        local isFriend = UnitIsFriend and UnitIsFriend("player", "target")
-        if isFriend or (myFaction and targetFaction and myFaction == targetFaction) then
+        local okFriend, isFriend = SafeCall(UnitIsFriend, "player", "target")
+        if okFriend and not IsSecret(isFriend) and isFriend then
+            return nil, nil
+        end
+        local okMyFac, myFaction = SafeCall(UnitFactionGroup, "player")
+        local okTgtFac, targetFaction = SafeCall(UnitFactionGroup, "target")
+        if okMyFac and okTgtFac and not IsSecret(myFaction) and not IsSecret(targetFaction)
+            and myFaction and targetFaction and myFaction == targetFaction
+        then
             return nil, nil
         end
     end
 
     local targetName = nil
     if NS.GetUnitNameNormalized then
-        targetName = NS.GetUnitNameNormalized("target")
-    elseif UnitName and NS.NormalizeName then
-        targetName = NS.NormalizeName(UnitName("target"))
+        local okNorm, norm = SafeCall(NS.GetUnitNameNormalized, "target")
+        if okNorm and not IsSecret(norm) then
+            targetName = norm
+        end
+    elseif NS.NormalizeName then
+        local okName, rawName = SafeCall(UnitName, "target")
+        if okName and not IsSecret(rawName) and rawName then
+            targetName = NS.NormalizeName(rawName)
+        end
     end
     if not targetName or targetName == "" then
         return nil, nil
     end
 
-    local targetClass = UnitClass and select(2, UnitClass("target")) or nil
+    local targetClass = nil
+    local okClass, _, classFile = SafeCall(UnitClass, "target")
+    if okClass and not IsSecret(classFile) and type(classFile) == "string" and classFile ~= "" then
+        targetClass = classFile
+    end
+
     return targetName, targetClass
 end
 
@@ -309,6 +485,444 @@ local function NormalizeTabName(tabName)
         return "commands"
     end
     return nil
+end
+
+--------------------------------------------------------------------------------
+-- Custom Zero-Taint Classic Dropdown System (Self-Contained Backdrop Menu)
+--------------------------------------------------------------------------------
+
+CloseActiveDropdown = function()
+    activeDropdownOwner = nil
+    activeDropdownConfig = nil
+    if dropdownMenu then
+        dropdownMenu:Hide()
+    end
+    if dropdownDismissCatcher then
+        dropdownDismissCatcher:Hide()
+    end
+end
+
+local function EnsureDropdownMenu()
+    if dropdownMenu then
+        return dropdownMenu
+    end
+
+    dropdownDismissCatcher = CreateFrame("Button", nil, UIParent)
+    dropdownDismissCatcher:SetAllPoints(UIParent)
+    if dropdownDismissCatcher.SetFrameStrata then
+        dropdownDismissCatcher:SetFrameStrata("DIALOG")
+    end
+    if dropdownDismissCatcher.SetFrameLevel then
+        dropdownDismissCatcher:SetFrameLevel(90)
+    end
+    dropdownDismissCatcher:EnableMouse(true)
+    dropdownDismissCatcher:Hide()
+    dropdownDismissCatcher:SetScript("OnClick", function()
+        CloseActiveDropdown()
+    end)
+
+    dropdownMenu = SafeCreateFrame("Frame", "GuildKoSDropdownMenu", UIParent, BACKDROP_TEMPLATE)
+    if dropdownMenu.SetFrameStrata then
+        dropdownMenu:SetFrameStrata("DIALOG")
+    end
+    if dropdownMenu.SetFrameLevel then
+        dropdownMenu:SetFrameLevel(100)
+    end
+    if dropdownMenu.SetClampedToScreen then
+        dropdownMenu:SetClampedToScreen(true)
+    end
+    dropdownMenu:EnableMouse(true)
+    ApplyBackdrop(dropdownMenu, DROPDOWN_BACKDROP, 0.05, 0.06, 0.09, 0.98, 0.72, 0.58, 0.24, 0.95)
+    dropdownMenu:Hide()
+
+    dropdownScrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSDropdownScrollFrame", dropdownMenu, "UIPanelScrollFrameTemplate")
+    dropdownScrollFrame:SetPoint("TOPLEFT", dropdownMenu, "TOPLEFT", 6, -6)
+    dropdownScrollFrame:SetPoint("BOTTOMRIGHT", dropdownMenu, "BOTTOMRIGHT", -6, 6)
+
+    dropdownScrollChild = CreateFrame("Frame", nil, dropdownScrollFrame)
+    dropdownScrollChild:SetSize(140, 1)
+    if dropdownScrollFrame.SetScrollChild then
+        dropdownScrollFrame:SetScrollChild(dropdownScrollChild)
+    end
+
+    dropdownMenu.scrollFrame = dropdownScrollFrame
+    dropdownMenu.scrollChild = dropdownScrollChild
+    dropdownMenu.rowPool = dropdownRowPool
+    if mainFrame then
+        mainFrame.dropdownMenu = dropdownMenu
+    end
+
+    return dropdownMenu
+end
+
+local function AcquireDropdownRow(index)
+    local row = dropdownRowPool[index]
+    if row then
+        return row
+    end
+
+    row = CreateFrame("Button", nil, dropdownScrollChild)
+    row:SetHeight(DROPDOWN_ROW_HEIGHT)
+    row:EnableMouse(true)
+
+    local selectedBg = row:CreateTexture(nil, "BACKGROUND")
+    selectedBg:SetAllPoints(row)
+    selectedBg:SetColorTexture(0.28, 0.22, 0.09, 0.78)
+    selectedBg:Hide()
+    row.selectedBg = selectedBg
+
+    local hoverBg = row:CreateTexture(nil, "HIGHLIGHT")
+    hoverBg:SetAllPoints(row)
+    hoverBg:SetColorTexture(1.0, 0.84, 0.30, 0.16)
+
+    local activeBar = row:CreateTexture(nil, "ARTWORK")
+    activeBar:SetWidth(2)
+    activeBar:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -2)
+    activeBar:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 0, 2)
+    activeBar:SetColorTexture(1.0, 0.82, 0.0, 1.0)
+    activeBar:Hide()
+    row.activeBar = activeBar
+
+    local previewBtn = CreateFrame("Button", nil, row)
+    previewBtn:SetSize(18, 18)
+    previewBtn:SetPoint("RIGHT", row, "RIGHT", -3, 0)
+    previewBtn:EnableMouse(true)
+    if previewBtn.SetFrameLevel and row.GetFrameLevel then
+        previewBtn:SetFrameLevel((row:GetFrameLevel() or 100) + 3)
+    end
+
+    local previewIcon = previewBtn:CreateTexture(nil, "ARTWORK")
+    previewIcon:SetSize(13, 13)
+    previewIcon:SetPoint("CENTER", previewBtn, "CENTER", 0, 0)
+    previewIcon:SetTexture("Interface\\Common\\VoiceChat-Speaker")
+    if previewIcon.SetVertexColor then
+        previewIcon:SetVertexColor(0.95, 0.78, 0.22, 0.95)
+    end
+    previewBtn.icon = previewIcon
+
+    previewBtn:SetScript("OnEnter", function(self)
+        if self.icon and self.icon.SetVertexColor then
+            self.icon:SetVertexColor(1.0, 0.94, 0.55, 1.0)
+        end
+        if GameTooltip then
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:ClearLines()
+            GameTooltip:AddLine("Preview sound", 1.0, 0.82, 0.0)
+            GameTooltip:Show()
+        end
+    end)
+    previewBtn:SetScript("OnLeave", function(self)
+        if self.icon and self.icon.SetVertexColor then
+            self.icon:SetVertexColor(0.95, 0.78, 0.22, 0.95)
+        end
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+    previewBtn:SetScript("OnClick", function()
+        if row.option and activeDropdownConfig and activeDropdownConfig.onPreview then
+            activeDropdownConfig.onPreview(row.option)
+        end
+    end)
+    previewBtn:Hide()
+    row.previewBtn = previewBtn
+
+    local label = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("LEFT", row, "LEFT", 8, 0)
+    label:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
+    row.label = label
+
+    row:SetScript("OnClick", function(self)
+        local cfg = activeDropdownConfig
+        local opt = self.option
+        CloseActiveDropdown()
+        if opt and cfg and cfg.onSelect then
+            cfg.onSelect(opt)
+        end
+    end)
+
+    dropdownRowPool[index] = row
+    return row
+end
+
+local function OpenDropdownMenu(anchorBtn, config)
+    if not anchorBtn or type(config) ~= "table" then
+        return
+    end
+
+    if activeDropdownOwner == anchorBtn and dropdownMenu and dropdownMenu:IsShown() then
+        CloseActiveDropdown()
+        return
+    end
+
+    CloseActiveDropdown()
+    EnsureDropdownMenu()
+
+    local items = config.items or {}
+    local itemCount = #items
+    if itemCount == 0 then
+        return
+    end
+
+    local maxVisible = config.maxVisible or 9
+    local needsScroll = (itemCount > maxVisible)
+    local visibleCount = math.min(itemCount, maxVisible)
+    local anchorWidth = (anchorBtn.GetWidth and anchorBtn:GetWidth()) or 0
+    local menuWidth = math.max(config.minWidth or 124, anchorWidth)
+    local menuHeight = visibleCount * DROPDOWN_ROW_HEIGHT + 12
+
+    dropdownMenu:SetSize(menuWidth, menuHeight)
+    dropdownMenu:ClearAllPoints()
+    if config.alignRight then
+        dropdownMenu:SetPoint("TOPRIGHT", anchorBtn, "BOTTOMRIGHT", 0, -2)
+    else
+        dropdownMenu:SetPoint("TOPLEFT", anchorBtn, "BOTTOMLEFT", 0, -2)
+    end
+
+    dropdownScrollFrame:ClearAllPoints()
+    dropdownScrollFrame:SetPoint("TOPLEFT", dropdownMenu, "TOPLEFT", 6, -6)
+    if needsScroll then
+        dropdownScrollFrame:SetPoint("BOTTOMRIGHT", dropdownMenu, "BOTTOMRIGHT", -24, 6)
+    else
+        dropdownScrollFrame:SetPoint("BOTTOMRIGHT", dropdownMenu, "BOTTOMRIGHT", -6, 6)
+    end
+
+    local scrollBar = dropdownScrollFrame.ScrollBar
+    if scrollBar and scrollBar.SetShown then
+        scrollBar:SetShown(needsScroll)
+    end
+
+    local rowWidth = math.max(80, menuWidth - (needsScroll and 30 or 12))
+    local showPreview = (config.showPreview == true)
+    local selectedValue = config.selectedValue
+
+    for i = 1, itemCount do
+        local opt = items[i]
+        local row = AcquireDropdownRow(i)
+        row.option = opt
+
+        local optValue = (opt.value ~= nil) and opt.value or opt.name
+        local optLabel = opt.label or opt.name or tostring(optValue or "")
+        local isSelected = (selectedValue ~= nil and optValue == selectedValue)
+
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", dropdownScrollChild, "TOPLEFT", 0, -((i - 1) * DROPDOWN_ROW_HEIGHT))
+        row:SetPoint("TOPRIGHT", dropdownScrollChild, "TOPRIGHT", 0, -((i - 1) * DROPDOWN_ROW_HEIGHT))
+
+        row.selectedBg:SetShown(isSelected)
+        row.activeBar:SetShown(isSelected)
+        row.previewBtn:SetShown(showPreview)
+
+        row.label:ClearAllPoints()
+        row.label:SetPoint("LEFT", row, "LEFT", 8, 0)
+        if showPreview then
+            row.label:SetPoint("RIGHT", row.previewBtn, "LEFT", -4, 0)
+        else
+            row.label:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+        end
+
+        if isSelected then
+            row.label:SetTextColor(1.0, 0.84, 0.16)
+        else
+            row.label:SetTextColor(0.90, 0.89, 0.85)
+        end
+        row.label:SetText(optLabel)
+        row:Show()
+    end
+
+    for i = itemCount + 1, #dropdownRowPool do
+        dropdownRowPool[i].option = nil
+        dropdownRowPool[i]:Hide()
+    end
+
+    dropdownScrollChild:SetSize(rowWidth, math.max(1, itemCount * DROPDOWN_ROW_HEIGHT))
+    if dropdownScrollFrame.SetVerticalScroll then
+        dropdownScrollFrame:SetVerticalScroll(0)
+    end
+    if dropdownScrollFrame.UpdateScrollChildRect then
+        dropdownScrollFrame:UpdateScrollChildRect()
+    end
+
+    activeDropdownOwner = anchorBtn
+    activeDropdownConfig = config
+
+    dropdownDismissCatcher:Show()
+    dropdownMenu:Show()
+    if dropdownMenu.Raise then
+        dropdownMenu:Raise()
+    end
+end
+
+local function CreateDropdownButton(parent, opts)
+    opts = opts or {}
+    local btn = SafeCreateFrame("Button", nil, parent, BACKDROP_TEMPLATE)
+    btn:SetSize(opts.width or 140, opts.height or 22)
+    btn:EnableMouse(true)
+    ApplyBackdrop(btn, INSET_BACKDROP, 0.05, 0.06, 0.09, 0.96, 0.55, 0.46, 0.24, 0.88)
+
+    local arrowTex = btn:CreateTexture(nil, "ARTWORK")
+    arrowTex:SetSize(13, 13)
+    arrowTex:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+    arrowTex:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+    if arrowTex.SetTexCoord then
+        arrowTex:SetTexCoord(0.12, 0.88, 0.12, 0.88)
+    end
+    if arrowTex.SetVertexColor then
+        arrowTex:SetVertexColor(0.92, 0.78, 0.30, 0.95)
+    end
+    btn.arrowTex = arrowTex
+
+    local rightAnchor = arrowTex
+    if opts.hasSpeaker then
+        local speakerBtn = CreateFrame("Button", nil, btn)
+        speakerBtn:SetSize(18, 18)
+        speakerBtn:SetPoint("RIGHT", arrowTex, "LEFT", -2, 0)
+        speakerBtn:EnableMouse(true)
+        if speakerBtn.SetFrameLevel and btn.GetFrameLevel then
+            speakerBtn:SetFrameLevel((btn:GetFrameLevel() or 20) + 3)
+        end
+
+        local speakerIcon = speakerBtn:CreateTexture(nil, "ARTWORK")
+        speakerIcon:SetSize(13, 13)
+        speakerIcon:SetPoint("CENTER", speakerBtn, "CENTER", 0, 0)
+        speakerIcon:SetTexture("Interface\\Common\\VoiceChat-Speaker")
+        if speakerIcon.SetVertexColor then
+            speakerIcon:SetVertexColor(0.95, 0.78, 0.22, 0.95)
+        end
+        speakerBtn.icon = speakerIcon
+
+        speakerBtn:SetScript("OnEnter", function(self)
+            if self.icon and self.icon.SetVertexColor then
+                self.icon:SetVertexColor(1.0, 0.94, 0.55, 1.0)
+            end
+            if GameTooltip then
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:ClearLines()
+                GameTooltip:AddLine("Preview sound", 1.0, 0.82, 0.0)
+                GameTooltip:Show()
+            end
+        end)
+        speakerBtn:SetScript("OnLeave", function(self)
+            if self.icon and self.icon.SetVertexColor then
+                self.icon:SetVertexColor(0.95, 0.78, 0.22, 0.95)
+            end
+            if GameTooltip then
+                GameTooltip:Hide()
+            end
+        end)
+        speakerBtn:SetScript("OnClick", function()
+            if opts.onPreview then
+                opts.onPreview()
+            end
+        end)
+
+        btn.speakerBtn = speakerBtn
+        rightAnchor = speakerBtn
+    end
+
+    local label = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("LEFT", btn, "LEFT", 8, 0)
+    label:SetPoint("RIGHT", rightAnchor, "LEFT", -4, 0)
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
+    label:SetTextColor(0.94, 0.92, 0.86)
+    btn.label = label
+
+    btn:SetScript("OnEnter", function(self)
+        if self.SetBackdropBorderColor then
+            self:SetBackdropBorderColor(0.86, 0.72, 0.28, 1.0)
+        end
+    end)
+    btn:SetScript("OnLeave", function(self)
+        if self.SetBackdropBorderColor then
+            self:SetBackdropBorderColor(0.55, 0.46, 0.24, 0.88)
+        end
+    end)
+    btn:SetScript("OnClick", function(self)
+        if opts.onOpen then
+            opts.onOpen(self)
+        end
+    end)
+
+    function btn:SetValueText(text)
+        self.label:SetText(text or "")
+    end
+
+    return btn
+end
+
+--------------------------------------------------------------------------------
+-- List View Helpers & Sorting
+--------------------------------------------------------------------------------
+
+local function GetEffectiveSortMode(isKosTab)
+    local settings = GetSettingsSafe()
+    local mode = settings and settings.listSortMode or "newest"
+    if mode ~= "newest" and mode ~= "name" and mode ~= "kills" then
+        mode = "newest"
+    end
+    if not isKosTab and mode == "kills" then
+        return "newest"
+    end
+    return mode
+end
+
+local function FormatSortLabel(mode)
+    if mode == "name" then
+        return "Sort: Name A-Z"
+    elseif mode == "kills" then
+        return "Sort: Most Kills"
+    end
+    return "Sort: Newest"
+end
+
+local function UpdateSortDropdownLabel()
+    if not mainFrame or not mainFrame.sortDropdown then
+        return
+    end
+    local isKosTab = (activeTab == "kos")
+    local mode = GetEffectiveSortMode(isKosTab)
+    mainFrame.sortDropdown:SetValueText(FormatSortLabel(mode))
+end
+
+local function SortEntries(entries, sortMode)
+    if sortMode == "name" then
+        table.sort(entries, function(a, b)
+            local na = string.lower(a.name or "")
+            local nb = string.lower(b.name or "")
+            if na ~= nb then
+                return na < nb
+            end
+            local ta = tonumber(a.updatedAt) or tonumber(a.addedAt) or 0
+            local tb = tonumber(b.updatedAt) or tonumber(b.addedAt) or 0
+            return ta > tb
+        end)
+    elseif sortMode == "kills" then
+        table.sort(entries, function(a, b)
+            local ka = GetEntryKillCount(a)
+            local kb = GetEntryKillCount(b)
+            if ka ~= kb then
+                return ka > kb
+            end
+            local ta = tonumber(a.updatedAt) or tonumber(a.addedAt) or 0
+            local tb = tonumber(b.updatedAt) or tonumber(b.addedAt) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    else
+        table.sort(entries, function(a, b)
+            local ta = tonumber(a.updatedAt) or tonumber(a.addedAt) or 0
+            local tb = tonumber(b.updatedAt) or tonumber(b.addedAt) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    end
 end
 
 local function ShowEntryTooltip(row)
@@ -603,6 +1217,19 @@ local function MatchesSearch(entry, queryLower)
     return false
 end
 
+local function GetContentScrollWidth(scrollFrame)
+    local rawWidth = scrollFrame and scrollFrame.GetWidth and scrollFrame:GetWidth()
+    if rawWidth and rawWidth > 60 then
+        return math.max(200, math.floor(rawWidth - 6))
+    end
+    local winW = (mainFrame and mainFrame.GetWidth and mainFrame:GetWidth()) or MIN_WINDOW_WIDTH
+    if not winW or winW < MIN_WINDOW_WIDTH then
+        winW = MIN_WINDOW_WIDTH
+    end
+    -- mainFrame width - left(12) - sidebar(138) - gap(10) - right(12) - scrollInsets(32) - pad(6)
+    return math.max(200, math.floor(winW - SIDEBAR_WIDTH - 72))
+end
+
 local function UpdateSyncDisplays()
     if not mainFrame then
         return
@@ -678,6 +1305,9 @@ RefreshListView = function()
     local isKosTab = (activeTab == "kos")
     local listType = (activeTab == "watch") and NS.LIST_WATCH or NS.LIST_KOS
     local guildKey = NS.GetGuildKey and NS.GetGuildKey() or nil
+    local sortMode = GetEffectiveSortMode(isKosTab)
+
+    UpdateSortDropdownLabel()
 
     local entries = {}
     if guildKey and NS.DB and NS.DB.GetAllEntries then
@@ -690,11 +1320,15 @@ RefreshListView = function()
         end
     end
 
+    SortEntries(entries, sortMode)
+
     local scrollChild = mainFrame.scrollChild
-    local rawScrollWidth = mainFrame.scrollFrame and mainFrame.scrollFrame.GetWidth and mainFrame.scrollFrame:GetWidth()
-    local scrollWidth = (rawScrollWidth and rawScrollWidth > 0) and rawScrollWidth or 384
-    local scrollChildWidth = math.max(200, scrollWidth - 6)
+    local scrollChildWidth = GetContentScrollWidth(mainFrame.scrollFrame)
     scrollChild:SetWidth(scrollChildWidth)
+
+    if mainFrame.emptyText then
+        mainFrame.emptyText:SetWidth(math.max(220, scrollChildWidth - 20))
+    end
 
     local count = #entries
     local yOffset = 0
@@ -827,18 +1461,470 @@ RefreshListView = function()
     end
 end
 
-local function RefreshSettingsView()
+--------------------------------------------------------------------------------
+-- Settings View Helpers, Checkboxes, Tooltips & Fluid Layout
+--------------------------------------------------------------------------------
+
+local function SetCheckboxEnabled(cb, enabled)
+    if not cb then
+        return
+    end
+    cb.isSubEnabled = enabled and true or false
+    if cb.SetEnabled then
+        cb:SetEnabled(cb.isSubEnabled)
+    end
+    if cb.SetAlpha then
+        cb:SetAlpha(cb.isSubEnabled and 1.0 or 0.45)
+    end
+    if cb.label and cb.label.SetTextColor then
+        if cb.isSubEnabled then
+            cb.label:SetTextColor(0.92, 0.91, 0.88)
+        else
+            cb.label:SetTextColor(0.55, 0.55, 0.58)
+        end
+    end
+end
+
+local function CreateSectionBox(parent, titleText)
+    local box = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    ApplyBackdrop(box, SECTION_BACKDROP, 0.06, 0.07, 0.10, 0.88, 0.48, 0.41, 0.24, 0.70)
+
+    local header = box:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    header:SetPoint("TOPLEFT", box, "TOPLEFT", 12, -10)
+    header:SetPoint("TOPRIGHT", box, "TOPRIGHT", -12, -10)
+    header:SetJustifyH("LEFT")
+    header:SetTextColor(1.0, 0.82, 0.0)
+    header:SetText(titleText)
+    box.header = header
+
+    local divider = box:CreateTexture(nil, "ARTWORK")
+    divider:SetHeight(1)
+    divider:SetPoint("TOPLEFT", box, "TOPLEFT", 10, -28)
+    divider:SetPoint("TOPRIGHT", box, "TOPRIGHT", -10, -28)
+    divider:SetColorTexture(0.65, 0.54, 0.24, 0.42)
+    box.divider = divider
+
+    return box
+end
+
+local function CreateSettingCheckbox(parent, opts)
+    local settingKey = opts.key
+    local labelText = opts.label
+    local indent = opts.indent or 0
+    local yOffset = opts.yOffset or -34
+    local tooltipTitle = opts.tooltipTitle or labelText
+    local tooltipBody = opts.tooltipBody or ""
+    local onChange = opts.onChange
+
+    local cb = SafeCreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    cb:SetSize(22, 22)
+    cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 10 + indent, yOffset)
+    if cb.SetMotionScriptsWhileDisabled then
+        cb:SetMotionScriptsWhileDisabled(true)
+    end
+    cb.settingKey = settingKey
+    cb.indent = indent
+    cb.tooltipTitle = tooltipTitle
+    cb.tooltipBody = tooltipBody
+    cb.isSubEnabled = true
+
+    local label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    label:SetPoint("LEFT", cb, "RIGHT", 6, 0)
+    label:SetWidth(310)
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
+    label:SetTextColor(0.92, 0.91, 0.88)
+    label:SetText(labelText)
+    cb.label = label
+
+    if cb.SetHitRectInsets then
+        cb:SetHitRectInsets(0, -300, 0, 0)
+    end
+
+    cb:SetScript("OnEnter", function(self)
+        if not GameTooltip then
+            return
+        end
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:ClearLines()
+        GameTooltip:AddLine(self.tooltipTitle or "", 1.0, 0.82, 0.0)
+        if self.tooltipBody and self.tooltipBody ~= "" then
+            GameTooltip:AddLine(self.tooltipBody, 1.0, 1.0, 1.0, true)
+        end
+        GameTooltip:Show()
+    end)
+    cb:SetScript("OnLeave", function()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+
+    cb:SetScript("OnClick", function(self)
+        CloseActiveDropdown()
+        local settings = GetSettingsSafe()
+        if not settings then
+            return
+        end
+        local checked = self:GetChecked() and true or false
+        settings[settingKey] = checked
+        if onChange then
+            onChange(checked)
+        end
+        if NS.FireCallback then
+            NS.FireCallback("SETTINGS_UPDATED")
+        end
+        RefreshSettingsView()
+    end)
+
+    settingCheckboxes[settingKey] = cb
+    return cb
+end
+
+local function CreateSoundChannelRow(parent, soundCaption, soundSettingKey, channelSettingKey, defaultSound, defaultChannel)
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetHeight(40)
+
+    local soundLabel = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    soundLabel:SetPoint("TOPLEFT", row, "TOPLEFT", 2, 0)
+    soundLabel:SetJustifyH("LEFT")
+    soundLabel:SetTextColor(0.76, 0.72, 0.58)
+    soundLabel:SetText(soundCaption)
+    row.soundLabel = soundLabel
+
+    local channelLabel = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    channelLabel:SetJustifyH("LEFT")
+    channelLabel:SetTextColor(0.76, 0.72, 0.58)
+    channelLabel:SetText("Sound Channel")
+    row.channelLabel = channelLabel
+
+    local soundDropdown = CreateDropdownButton(row, {
+        width = 200,
+        height = 22,
+        hasSpeaker = true,
+        onPreview = function()
+            local settings = GetSettingsSafe()
+            local sName = (settings and settings[soundSettingKey]) or defaultSound
+            local sChan = (settings and settings[channelSettingKey]) or defaultChannel
+            PlaySoundPreview(sName, sChan)
+        end,
+        onOpen = function(triggerBtn)
+            local settings = GetSettingsSafe()
+            local currentSound = (settings and settings[soundSettingKey]) or defaultSound
+            local currentChannel = (settings and settings[channelSettingKey]) or defaultChannel
+            local rawSounds = GetSoundsList()
+            local items = {}
+            for i = 1, #rawSounds do
+                local s = rawSounds[i]
+                local labelStr = s.name or "Unknown"
+                if s.source == "SharedMedia" then
+                    labelStr = labelStr .. " |cff8a8d96(LSM)|r"
+                end
+                items[#items + 1] = {
+                    value = s.name,
+                    name = s.name,
+                    label = labelStr,
+                }
+            end
+            OpenDropdownMenu(triggerBtn, {
+                items = items,
+                selectedValue = currentSound,
+                showPreview = true,
+                maxVisible = 9,
+                minWidth = 200,
+                onPreview = function(opt)
+                    local st = GetSettingsSafe()
+                    local ch = (st and st[channelSettingKey]) or defaultChannel
+                    PlaySoundPreview(opt.name, ch)
+                end,
+                onSelect = function(opt)
+                    local st = GetSettingsSafe()
+                    if st then
+                        st[soundSettingKey] = opt.name
+                    end
+                    local ch = (st and st[channelSettingKey]) or currentChannel
+                    triggerBtn:SetValueText(opt.name)
+                    PlaySoundPreview(opt.name, ch)
+                    if NS.FireCallback then
+                        NS.FireCallback("SETTINGS_UPDATED")
+                    end
+                end,
+            })
+        end,
+    })
+    soundDropdown:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -14)
+    row.soundDropdown = soundDropdown
+
+    local channelDropdown = CreateDropdownButton(row, {
+        width = 110,
+        height = 22,
+        hasSpeaker = false,
+        onOpen = function(triggerBtn)
+            local settings = GetSettingsSafe()
+            local currentChannel = (settings and settings[channelSettingKey]) or defaultChannel
+            local channels = GetChannelsList()
+            local items = {}
+            for i = 1, #channels do
+                items[#items + 1] = {
+                    value = channels[i],
+                    name = channels[i],
+                    label = channels[i],
+                }
+            end
+            OpenDropdownMenu(triggerBtn, {
+                items = items,
+                selectedValue = currentChannel,
+                showPreview = false,
+                maxVisible = 6,
+                minWidth = 104,
+                alignRight = true,
+                onSelect = function(opt)
+                    local st = GetSettingsSafe()
+                    if st then
+                        st[channelSettingKey] = opt.value
+                    end
+                    triggerBtn:SetValueText(opt.value)
+                    if NS.FireCallback then
+                        NS.FireCallback("SETTINGS_UPDATED")
+                    end
+                end,
+            })
+        end,
+    })
+    channelDropdown:SetPoint("LEFT", soundDropdown, "RIGHT", 8, 0)
+    channelLabel:SetPoint("TOPLEFT", channelDropdown, "TOPLEFT", 2, 14)
+    row.channelDropdown = channelDropdown
+
+    return row
+end
+
+local function LayoutSettingsView(scrollWidth)
+    if not mainFrame or not mainFrame.settingsScrollChild then
+        return
+    end
+
+    local child = mainFrame.settingsScrollChild
+    local sectionWidth = math.max(200, scrollWidth - 4)
+    child:SetWidth(scrollWidth)
+
+    -- Update checkbox label widths and hit rects cleanly
+    for _, cb in pairs(settingCheckboxes) do
+        local labelWidth = math.max(120, sectionWidth - 46 - (cb.indent or 0))
+        if cb.label then
+            cb.label:SetWidth(labelWidth)
+        end
+        if cb.SetHitRectInsets then
+            cb:SetHitRectInsets(0, -labelWidth, 0, 0)
+        end
+    end
+
+    -- Section 1: Recent Sightings
+    local sec1 = mainFrame.settingsSec1
+    local noteWidth = math.max(160, sectionWidth - 24)
+    local noteHeight = 32
+    if mainFrame.openWorldNote then
+        noteHeight = MeasureLineHeight(
+            mainFrame.openWorldNote,
+            mainFrame.openWorldNote:GetText() or "",
+            noteWidth,
+            13
+        )
+    end
+    local sec1Height = 136 + noteHeight + 12
+    sec1:ClearAllPoints()
+    sec1:SetPoint("TOPLEFT", child, "TOPLEFT", 0, 0)
+    sec1:SetWidth(sectionWidth)
+    sec1:SetHeight(sec1Height)
+
+    -- Section 2: Alerts (checkboxes on top, divider, sound settings at bottom)
+    local sec2 = mainFrame.settingsSec2
+    local pairRowWidth = math.max(180, sectionWidth - 46)
+    local gap = 8
+    local soundW = math.max(110, math.floor((pairRowWidth - gap) * 0.65))
+    local channelW = math.max(76, pairRowWidth - gap - soundW)
+
+    local function LayoutSoundPair(pairRow)
+        if not pairRow then
+            return
+        end
+        pairRow:SetWidth(pairRowWidth)
+        pairRow.soundDropdown:SetWidth(soundW)
+        pairRow.channelDropdown:SetWidth(channelW)
+    end
+
+    LayoutSoundPair(mainFrame.kosSoundRow)
+    LayoutSoundPair(mainFrame.watchSoundRow)
+
+    local sec2Height = 310
+    local sec2Top = sec1Height + 8
+    sec2:ClearAllPoints()
+    sec2:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -sec2Top)
+    sec2:SetWidth(sectionWidth)
+    sec2:SetHeight(sec2Height)
+
+    -- Section 3: Group Alerts, Chat & Interface
+    local sec3 = mainFrame.settingsSec3
+    local sec3Height = 116
+    local sec3Top = sec2Top + sec2Height + 8
+    sec3:ClearAllPoints()
+    sec3:SetPoint("TOPLEFT", child, "TOPLEFT", 0, -sec3Top)
+    sec3:SetWidth(sectionWidth)
+    sec3:SetHeight(sec3Height)
+
+    local totalHeight = sec3Top + sec3Height + 8
+    child:SetHeight(totalHeight)
+    if mainFrame.settingsScrollFrame and mainFrame.settingsScrollFrame.UpdateScrollChildRect then
+        mainFrame.settingsScrollFrame:UpdateScrollChildRect()
+    end
+end
+
+RefreshSettingsView = function()
     local settings = GetSettingsSafe()
     if not settings then
         return
     end
+
     for key, cb in pairs(settingCheckboxes) do
         cb:SetChecked(settings[key] == true)
     end
+
+    -- Sub-option enable/disable state
+    local sightingsWatchOn = (settings.showWatchedInSightings == true)
+    SetCheckboxEnabled(settingCheckboxes.showSameFactionWatchInSightings, sightingsWatchOn)
+
+    local watchAlertOrSoundOn = (settings.watchAlertEnabled == true) or (settings.watchAlertSound == true)
+    SetCheckboxEnabled(settingCheckboxes.watchAlertSameFaction, watchAlertOrSoundOn)
+
+    -- Sound & Channel dropdown displays
+    if mainFrame then
+        if mainFrame.kosSoundDropdown then
+            mainFrame.kosSoundDropdown:SetValueText(settings.kosSoundName or "Raid Warning")
+        end
+        if mainFrame.kosChannelDropdown then
+            mainFrame.kosChannelDropdown:SetValueText(settings.kosSoundChannel or "Master")
+        end
+        if mainFrame.watchSoundDropdown then
+            mainFrame.watchSoundDropdown:SetValueText(settings.watchSoundName or "Map Ping")
+        end
+        if mainFrame.watchChannelDropdown then
+            mainFrame.watchChannelDropdown:SetValueText(settings.watchSoundChannel or "Master")
+        end
+        if mainFrame.kosSoundRow and mainFrame.kosSoundRow.SetAlpha then
+            mainFrame.kosSoundRow:SetAlpha((settings.kosAlertSound == true) and 1.0 or 0.65)
+        end
+        if mainFrame.watchSoundRow and mainFrame.watchSoundRow.SetAlpha then
+            mainFrame.watchSoundRow:SetAlpha((settings.watchAlertSound == true) and 1.0 or 0.65)
+        end
+    end
+
     UpdateSyncDisplays()
 end
 
+--------------------------------------------------------------------------------
+-- Commands View Fluid Layout
+--------------------------------------------------------------------------------
+
+local function LayoutCommandsView(scrollWidth)
+    if not mainFrame or not mainFrame.commandsScrollChild or not mainFrame.commandRows then
+        return
+    end
+
+    local child = mainFrame.commandsScrollChild
+    child:SetWidth(scrollWidth)
+
+    local y = 32
+    local cmdColW = 160
+    local descWidth = math.max(120, scrollWidth - cmdColW - 26)
+
+    for i = 1, #mainFrame.commandRows do
+        local pair = mainFrame.commandRows[i]
+        pair.cmdText:ClearAllPoints()
+        pair.cmdText:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+        pair.cmdText:SetWidth(cmdColW)
+
+        pair.descText:ClearAllPoints()
+        pair.descText:SetPoint("TOPLEFT", child, "TOPLEFT", 10 + cmdColW + 6, -y)
+        local descH = MeasureLineHeight(pair.descText, pair.descText:GetText() or "", descWidth, 14)
+
+        y = y + math.max(20, descH + 6)
+    end
+
+    local bodyWidth = math.max(160, scrollWidth - 24)
+
+    y = y + 6
+    mainFrame.cmdDivider:ClearAllPoints()
+    mainFrame.cmdDivider:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+    mainFrame.cmdDivider:SetPoint("TOPRIGHT", child, "TOPRIGHT", -10, -y)
+
+    y = y + 12
+    mainFrame.cmdCooldownHeader:ClearAllPoints()
+    mainFrame.cmdCooldownHeader:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+
+    y = y + 20
+    mainFrame.cmdCooldownBody:ClearAllPoints()
+    mainFrame.cmdCooldownBody:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+    local cooldownH = MeasureLineHeight(mainFrame.cmdCooldownBody, mainFrame.cmdCooldownBody:GetText() or "", bodyWidth, 14)
+
+    y = y + cooldownH + 14
+    mainFrame.cmdPermHeader:ClearAllPoints()
+    mainFrame.cmdPermHeader:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+
+    y = y + 20
+    mainFrame.cmdPermBody:ClearAllPoints()
+    mainFrame.cmdPermBody:SetPoint("TOPLEFT", child, "TOPLEFT", 10, -y)
+    local permH = MeasureLineHeight(mainFrame.cmdPermBody, mainFrame.cmdPermBody:GetText() or "", bodyWidth, 14)
+
+    local totalHeight = y + permH + 14
+    child:SetHeight(totalHeight)
+    if mainFrame.commandsScrollFrame and mainFrame.commandsScrollFrame.UpdateScrollChildRect then
+        mainFrame.commandsScrollFrame:UpdateScrollChildRect()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Fluid Layout Coordinator (Resize Safe)
+--------------------------------------------------------------------------------
+
+UpdateFluidLayout = function()
+    if not mainFrame or isUpdatingLayout then
+        return
+    end
+    isUpdatingLayout = true
+
+    local ok, err = pcall(function()
+        if mainFrame.scrollFrame and mainFrame.scrollChild then
+            local listW = GetContentScrollWidth(mainFrame.scrollFrame)
+            mainFrame.scrollChild:SetWidth(listW)
+            if mainFrame.emptyText then
+                mainFrame.emptyText:SetWidth(math.max(220, listW - 20))
+            end
+            if activeTab == "kos" or activeTab == "watch" then
+                RefreshListView()
+            end
+        end
+
+        if mainFrame.settingsScrollFrame and mainFrame.settingsScrollChild then
+            local settingsW = GetContentScrollWidth(mainFrame.settingsScrollFrame)
+            LayoutSettingsView(settingsW)
+        end
+
+        if mainFrame.commandsScrollFrame and mainFrame.commandsScrollChild then
+            local commandsW = GetContentScrollWidth(mainFrame.commandsScrollFrame)
+            LayoutCommandsView(commandsW)
+        end
+    end)
+
+    isUpdatingLayout = false
+    if not ok and NS.Print then
+        NS.Print("Layout error: " .. tostring(err))
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Tab Switching & View Builders
+--------------------------------------------------------------------------------
+
 local function SwitchTab(tabKey)
+    CloseActiveDropdown()
     activeTab = tabKey or "kos"
     if not mainFrame then
         return
@@ -849,14 +1935,16 @@ local function SwitchTab(tabKey)
     mainFrame.settingsView:SetShown(activeTab == "settings")
     mainFrame.commandsView:SetShown(activeTab == "commands")
 
-    if isListTab and mainFrame.addBtn then
+    if isListTab and mainFrame.listHeaderLabel then
         if activeTab == "kos" then
             mainFrame.listHeaderLabel:SetText("|cffff4d4dKill on Sight|r")
         else
             mainFrame.listHeaderLabel:SetText("|cffe6b800Watch List|r")
         end
+        UpdateSortDropdownLabel()
     end
 
+    UpdateFluidLayout()
     UI:Refresh()
 end
 
@@ -885,14 +1973,14 @@ local function CreateNavButton(parent, tabKey, labelText, yOffset, badgeColor)
     btn.activeBar = activeBar
 
     local label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("LEFT", btn, "LEFT", 11, 0)
+    label:SetPoint("LEFT", btn, "LEFT", 10, 0)
     label:SetJustifyH("LEFT")
     label:SetText(labelText)
     btn.label = label
 
     if badgeColor then
         local badge = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        badge:SetPoint("RIGHT", btn, "RIGHT", -9, 0)
+        badge:SetPoint("RIGHT", btn, "RIGHT", -8, 0)
         badge:SetJustifyH("RIGHT")
         badge:SetTextColor(badgeColor[1], badgeColor[2], badgeColor[3])
         badge:SetText("0")
@@ -907,53 +1995,56 @@ local function CreateNavButton(parent, tabKey, labelText, yOffset, badgeColor)
     return btn
 end
 
-local function CreateSettingCheckbox(parent, settingKey, labelText, yOffset, onChange)
-    local cb = SafeCreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
-    cb:SetSize(24, 24)
-    cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 10, yOffset)
-    if cb.SetHitRectInsets then
-        cb:SetHitRectInsets(0, -340, 0, 0)
-    end
-
-    local label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    label:SetPoint("LEFT", cb, "RIGHT", 6, 0)
-    label:SetWidth(350)
-    label:SetJustifyH("LEFT")
-    label:SetText(labelText)
-    cb.label = label
-
-    cb:SetScript("OnClick", function(self)
-        local settings = GetSettingsSafe()
-        if not settings then
-            return
-        end
-        local checked = self:GetChecked() and true or false
-        settings[settingKey] = checked
-        if onChange then
-            onChange(checked)
-        end
-        if NS.FireCallback then
-            NS.FireCallback("SETTINGS_UPDATED")
-        end
-    end)
-
-    settingCheckboxes[settingKey] = cb
-    return cb
-end
-
 local function BuildListView(contentArea)
     local listView = CreateFrame("Frame", nil, contentArea)
     listView:SetAllPoints(contentArea)
 
     local headerLabel = listView:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    headerLabel:SetPoint("TOPLEFT", listView, "TOPLEFT", 2, -2)
+    headerLabel:SetPoint("TOPLEFT", listView, "TOPLEFT", 2, -3)
     headerLabel:SetText("|cffff4d4dKill on Sight|r")
     mainFrame.listHeaderLabel = headerLabel
 
+    -- Compact Classic Sort dropdown on top-right of list header bar
+    local sortDropdown = CreateDropdownButton(listView, {
+        width = 132,
+        height = 20,
+        hasSpeaker = false,
+        onOpen = function(triggerBtn)
+            local isKosTab = (activeTab == "kos")
+            local currentMode = GetEffectiveSortMode(isKosTab)
+            local items = {
+                { value = "newest", label = "Newest" },
+                { value = "name", label = "Name A-Z" },
+            }
+            if isKosTab then
+                items[#items + 1] = { value = "kills", label = "Most Kills" }
+            end
+            OpenDropdownMenu(triggerBtn, {
+                items = items,
+                selectedValue = currentMode,
+                showPreview = false,
+                maxVisible = 5,
+                minWidth = 132,
+                alignRight = true,
+                onSelect = function(opt)
+                    local settings = GetSettingsSafe()
+                    if settings then
+                        settings.listSortMode = opt.value
+                    end
+                    UpdateSortDropdownLabel()
+                    RefreshListView()
+                end,
+            })
+        end,
+    })
+    sortDropdown:SetPoint("TOPRIGHT", listView, "TOPRIGHT", 0, 0)
+    sortDropdown:SetValueText("Sort: Newest")
+    mainFrame.sortDropdown = sortDropdown
+
     -- Search box container
     local searchBg = SafeCreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
-    searchBg:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -24)
-    searchBg:SetPoint("TOPRIGHT", listView, "TOPRIGHT", -88, -24)
+    searchBg:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -26)
+    searchBg:SetPoint("TOPRIGHT", listView, "TOPRIGHT", -88, -26)
     searchBg:SetHeight(24)
     ApplyBackdrop(searchBg, INSET_BACKDROP, 0.03, 0.04, 0.06, 0.95, 0.50, 0.44, 0.28, 0.85)
 
@@ -996,6 +2087,7 @@ local function BuildListView(contentArea)
     end)
     searchBg:EnableMouse(true)
     searchBg:SetScript("OnMouseDown", function()
+        CloseActiveDropdown()
         searchBox:SetFocus()
     end)
     mainFrame.searchBox = searchBox
@@ -1003,11 +2095,12 @@ local function BuildListView(contentArea)
     -- + Add button
     local addBtn = SafeCreateFrame("Button", nil, listView, "UIPanelButtonTemplate")
     addBtn:SetSize(80, 24)
-    addBtn:SetPoint("TOPRIGHT", listView, "TOPRIGHT", 0, -24)
+    addBtn:SetPoint("TOPRIGHT", listView, "TOPRIGHT", 0, -26)
     if addBtn.SetText then
         addBtn:SetText("+ Add")
     end
     addBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
         local listType = (activeTab == "watch") and NS.LIST_WATCH or NS.LIST_KOS
         local prefillName, prefillClass = GetValidTargetPrefill(listType)
         if NS.Popup and NS.Popup.OpenAdd then
@@ -1018,13 +2111,18 @@ local function BuildListView(contentArea)
 
     -- Inset list container
     local listContainer = SafeCreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
-    listContainer:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -54)
+    listContainer:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -56)
     listContainer:SetPoint("BOTTOMRIGHT", listView, "BOTTOMRIGHT", 0, 0)
     ApplyBackdrop(listContainer, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
     local scrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSListScrollFrame", listContainer, "UIPanelScrollFrameTemplate")
     scrollFrame:SetPoint("TOPLEFT", listContainer, "TOPLEFT", 6, -6)
     scrollFrame:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -26, 6)
+    if scrollFrame.HookScript then
+        pcall(scrollFrame.HookScript, scrollFrame, "OnVerticalScroll", function()
+            CloseActiveDropdown()
+        end)
+    end
 
     local scrollChild = CreateFrame("Frame", nil, scrollFrame)
     scrollChild:SetSize(376, 1)
@@ -1050,83 +2148,249 @@ local function BuildSettingsView(contentArea)
     settingsView:SetAllPoints(contentArea)
     settingsView:Hide()
 
+    -- Upper scrollable settings container (above sticky action bar)
     local panelBg = SafeCreateFrame("Frame", nil, settingsView, BACKDROP_TEMPLATE)
-    panelBg:SetAllPoints(settingsView)
+    panelBg:SetPoint("TOPLEFT", settingsView, "TOPLEFT", 0, 0)
+    panelBg:SetPoint("BOTTOMRIGHT", settingsView, "BOTTOMRIGHT", 0, STICKY_BAR_HEIGHT + 6)
     ApplyBackdrop(panelBg, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
-    local alertsHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    alertsHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -10)
-    alertsHeader:SetTextColor(1.0, 0.82, 0.0)
-    alertsHeader:SetText("Alerts & Recent Sightings")
+    local settingsScrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSSettingsScrollFrame", panelBg, "UIPanelScrollFrameTemplate")
+    settingsScrollFrame:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 6, -6)
+    settingsScrollFrame:SetPoint("BOTTOMRIGHT", panelBg, "BOTTOMRIGHT", -26, 6)
+    if settingsScrollFrame.HookScript then
+        pcall(settingsScrollFrame.HookScript, settingsScrollFrame, "OnVerticalScroll", function()
+            CloseActiveDropdown()
+        end)
+    end
 
-    CreateSettingCheckbox(panelBg, "showRecentSightings", "Show Recent Sightings window (KoS only)", -30, function()
-        if NS.Sightings and NS.Sightings.UpdateVisibility then
-            NS.Sightings:UpdateVisibility()
-        end
-    end)
+    local settingsScrollChild = CreateFrame("Frame", nil, settingsScrollFrame)
+    settingsScrollChild:SetSize(376, 600)
+    if settingsScrollFrame.SetScrollChild then
+        settingsScrollFrame:SetScrollChild(settingsScrollChild)
+    end
 
-    CreateSettingCheckbox(panelBg, "lockSightings", "Lock Recent Sightings window position", -54, function()
-        if NS.Sightings and NS.Sightings.UpdateVisibility then
-            NS.Sightings:UpdateVisibility()
-        end
-    end)
+    ----------------------------------------------------------------------------
+    -- Section 1: Recent Sightings
+    ----------------------------------------------------------------------------
+    local sec1 = CreateSectionBox(settingsScrollChild, "Recent Sightings")
 
-    CreateSettingCheckbox(panelBg, "kosAlertEnabled", "Enable KoS detection UI alert banner", -78)
-    CreateSettingCheckbox(panelBg, "kosAlertSound", "Play KoS detection alert sound", -102)
-    CreateSettingCheckbox(panelBg, "watchAlertSound", "Play Watched detection alert sound", -126)
+    CreateSettingCheckbox(sec1, {
+        key = "showRecentSightings",
+        label = "Show Recent Sightings window",
+        yOffset = -34,
+        tooltipBody = "Default OFF – Shows a floating click-to-target list of nearby KoS players (auto-clears after 30s). Automatically pauses and hides in dungeons, battlegrounds, arenas, and raids.",
+        onChange = function()
+            if NS.Sightings and NS.Sightings.UpdateVisibility then
+                NS.Sightings:UpdateVisibility()
+            end
+        end,
+    })
 
-    local openWorldNote = panelBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    openWorldNote:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -154)
-    openWorldNote:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -154)
+    CreateSettingCheckbox(sec1, {
+        key = "showWatchedInSightings",
+        label = "Include Watch List in Recent Sightings",
+        yOffset = -58,
+        tooltipBody = "Default OFF – Also populates Recent Sightings with detected enemy-faction players on your Watch List (highlighted in amber).",
+        onChange = function()
+            if NS.Sightings then
+                if NS.Sightings.UpdateVisibility then
+                    NS.Sightings:UpdateVisibility()
+                end
+                if NS.Sightings.Refresh then
+                    NS.Sightings:Refresh()
+                end
+            end
+        end,
+    })
+
+    CreateSettingCheckbox(sec1, {
+        key = "showSameFactionWatchInSightings",
+        label = "Include same faction",
+        indent = 22,
+        yOffset = -82,
+        tooltipBody = "Default OFF – When Watch List sightings are enabled, also show same-faction Watch List players in Recent Sightings.",
+        onChange = function()
+            if NS.Sightings and NS.Sightings.Refresh then
+                NS.Sightings:Refresh()
+            end
+        end,
+    })
+
+    CreateSettingCheckbox(sec1, {
+        key = "autoHideSightingsEmpty",
+        label = "Auto-hide Recent Sightings when nobody is nearby",
+        yOffset = -106,
+        tooltipBody = "Default OFF – Automatically hides the Recent Sightings window when empty and shows it when someone is spotted. Note: because click-to-target rows are protected during combat, showing/hiding defers until combat ends.",
+        onChange = function()
+            if NS.Sightings and NS.Sightings.UpdateVisibility then
+                NS.Sightings:UpdateVisibility()
+            end
+        end,
+    })
+
+    local openWorldNote = sec1:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    openWorldNote:SetPoint("TOPLEFT", sec1, "TOPLEFT", 12, -134)
+    openWorldNote:SetPoint("TOPRIGHT", sec1, "TOPRIGHT", -12, -134)
     openWorldNote:SetJustifyH("LEFT")
     openWorldNote:SetWordWrap(true)
     openWorldNote:SetTextColor(0.82, 0.75, 0.56)
-    openWorldNote:SetText("Open-world only: live detection, alerts, tooltips, sightings, and kill tracking pause automatically in battlegrounds and instances.")
+    openWorldNote:SetText("Open-world only: live detection, alerts, tooltips, Recent Sightings, and kill tracking pause and hide automatically in dungeons, battlegrounds, arenas, and raids.")
 
-    local divider = panelBg:CreateTexture(nil, "ARTWORK")
-    divider:SetHeight(1)
-    divider:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -188)
-    divider:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -188)
-    divider:SetColorTexture(0.65, 0.54, 0.24, 0.45)
+    ----------------------------------------------------------------------------
+    -- Section 2: Alerts (Checkboxes on top, divider, Sound Settings at bottom)
+    ----------------------------------------------------------------------------
+    local sec2 = CreateSectionBox(settingsScrollChild, "Alerts")
 
-    local generalHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    generalHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -197)
-    generalHeader:SetTextColor(1.0, 0.82, 0.0)
-    generalHeader:SetText("Chat & Interface")
+    CreateSettingCheckbox(sec2, {
+        key = "kosAlertEnabled",
+        label = "Enable KoS detection alerts",
+        yOffset = -34,
+        tooltipBody = "Default ON – Alerts you when a KoS player is nearby (max once per 5 minutes per player, once per minute overall).",
+    })
 
-    CreateSettingCheckbox(panelBg, "showKillAnnouncements", "Show Guild KoS Kill announcements in chat", -216)
-    CreateSettingCheckbox(panelBg, "showMinimapButton", "Show Minimap button", -240, function()
-        if NS.Minimap and NS.Minimap.UpdateVisibility then
-            NS.Minimap:UpdateVisibility()
-        end
-    end)
+    CreateSettingCheckbox(sec2, {
+        key = "muteKosInSanctuary",
+        label = "Mute KoS alerts in sanctuary / neutral cities",
+        yOffset = -58,
+        tooltipBody = "Default OFF – Suppresses KoS detection alerts in Gadgetzan, Booty Bay, and other neutral/sanctuary hubs.",
+    })
 
-    local divider2 = panelBg:CreateTexture(nil, "ARTWORK")
-    divider2:SetHeight(1)
-    divider2:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -270)
-    divider2:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -270)
-    divider2:SetColorTexture(0.65, 0.54, 0.24, 0.45)
+    CreateSettingCheckbox(sec2, {
+        key = "watchAlertEnabled",
+        label = "Enable Watch List detection alerts",
+        yOffset = -82,
+        tooltipBody = "Default OFF – Alerts you with an amber banner when a Watch List player is nearby (max once per 5 minutes per player, once per minute overall).",
+    })
 
-    -- Action buttons
-    local testAlertBtn = SafeCreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
-    testAlertBtn:SetSize(136, 24)
-    testAlertBtn:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -282)
-    if testAlertBtn.SetText then
-        testAlertBtn:SetText("Test KoS Alert")
+    CreateSettingCheckbox(sec2, {
+        key = "watchAlertSameFaction",
+        label = "Include same faction",
+        indent = 22,
+        yOffset = -106,
+        tooltipBody = "Default OFF – When Watch List detection alerts or sound are enabled, also trigger for same-faction Watch List players.",
+    })
+
+    CreateSettingCheckbox(sec2, {
+        key = "muteWatchInSanctuary",
+        label = "Mute Watch List alerts in sanctuary / neutral cities",
+        yOffset = -130,
+        tooltipBody = "Default OFF – Suppresses Watch List detection alerts in Gadgetzan, Booty Bay, and other neutral/sanctuary hubs.",
+    })
+
+    local soundDivider = sec2:CreateTexture(nil, "ARTWORK")
+    soundDivider:SetHeight(1)
+    soundDivider:SetPoint("TOPLEFT", sec2, "TOPLEFT", 12, -160)
+    soundDivider:SetPoint("TOPRIGHT", sec2, "TOPRIGHT", -12, -160)
+    soundDivider:SetColorTexture(0.65, 0.54, 0.24, 0.42)
+
+    CreateSettingCheckbox(sec2, {
+        key = "kosAlertSound",
+        label = "Play KoS detection alert sound",
+        yOffset = -168,
+        tooltipBody = "Default ON – Plays the selected sound effect on its chosen channel whenever a KoS alert triggers.",
+    })
+
+    local kosSoundRow = CreateSoundChannelRow(
+        sec2,
+        "KoS Alert Sound",
+        "kosSoundName",
+        "kosSoundChannel",
+        "Raid Warning",
+        "Master"
+    )
+    kosSoundRow:SetPoint("TOPLEFT", sec2, "TOPLEFT", 34, -193)
+
+    CreateSettingCheckbox(sec2, {
+        key = "watchAlertSound",
+        label = "Play Watched detection alert sound",
+        yOffset = -238,
+        tooltipBody = "Default OFF – Plays the selected sound effect on its chosen channel when a Watch List player is detected.",
+    })
+
+    local watchSoundRow = CreateSoundChannelRow(
+        sec2,
+        "Watched Alert Sound",
+        "watchSoundName",
+        "watchSoundChannel",
+        "Map Ping",
+        "Master"
+    )
+    watchSoundRow:SetPoint("TOPLEFT", sec2, "TOPLEFT", 34, -263)
+
+    ----------------------------------------------------------------------------
+    -- Section 3: Group Alerts, Chat & Interface
+    ----------------------------------------------------------------------------
+    local sec3 = CreateSectionBox(settingsScrollChild, "Group Alerts, Chat & Interface")
+
+    CreateSettingCheckbox(sec3, {
+        key = "notifyGroupWatch",
+        label = "Notify if a Party/Raid member is on the watch list",
+        yOffset = -34,
+        tooltipBody = "Default ON – Works everywhere (open world, battlegrounds, instances). Prints a quiet chat notice when a party or raid member is on your guild Watch List.",
+    })
+
+    CreateSettingCheckbox(sec3, {
+        key = "showKillAnnouncements",
+        label = "Show Guild KoS Kills in chat window",
+        yOffset = -58,
+        tooltipBody = "Default ON – When a guild member kills a KoS player in the open world, displays a grouped kill message in your chat box.",
+    })
+
+    CreateSettingCheckbox(sec3, {
+        key = "showMinimapButton",
+        label = "Show Minimap button",
+        yOffset = -82,
+        tooltipBody = "Default ON – Displays the draggable GuildKoS button around your minimap. You can always open the window with /gkos.",
+        onChange = function()
+            if NS.Minimap and NS.Minimap.UpdateVisibility then
+                NS.Minimap:UpdateVisibility()
+            end
+        end,
+    })
+
+    ----------------------------------------------------------------------------
+    -- Sticky Bottom Action Bar (outside scroll area)
+    ----------------------------------------------------------------------------
+    local stickyBar = SafeCreateFrame("Frame", nil, settingsView, BACKDROP_TEMPLATE)
+    stickyBar:SetPoint("BOTTOMLEFT", settingsView, "BOTTOMLEFT", 0, 0)
+    stickyBar:SetPoint("BOTTOMRIGHT", settingsView, "BOTTOMRIGHT", 0, 0)
+    stickyBar:SetHeight(STICKY_BAR_HEIGHT)
+    ApplyBackdrop(stickyBar, INSET_BACKDROP, 0.05, 0.06, 0.09, 0.96, 0.55, 0.46, 0.24, 0.90)
+
+    local testKosAlertBtn = SafeCreateFrame("Button", nil, stickyBar, "UIPanelButtonTemplate")
+    testKosAlertBtn:SetSize(116, 22)
+    testKosAlertBtn:SetPoint("TOPLEFT", stickyBar, "TOPLEFT", 10, -8)
+    if testKosAlertBtn.SetText then
+        testKosAlertBtn:SetText("Test KoS Alert")
     end
-    testAlertBtn:SetScript("OnClick", function()
+    testKosAlertBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
         if NS.Detector and NS.Detector.TriggerTestAlert then
             NS.Detector:TriggerTestAlert()
         end
     end)
 
-    local forceSyncBtn = SafeCreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
-    forceSyncBtn:SetSize(136, 24)
-    forceSyncBtn:SetPoint("LEFT", testAlertBtn, "RIGHT", 10, 0)
+    local testWatchAlertBtn = SafeCreateFrame("Button", nil, stickyBar, "UIPanelButtonTemplate")
+    testWatchAlertBtn:SetSize(124, 22)
+    testWatchAlertBtn:SetPoint("LEFT", testKosAlertBtn, "RIGHT", 8, 0)
+    if testWatchAlertBtn.SetText then
+        testWatchAlertBtn:SetText("Test Watch Alert")
+    end
+    testWatchAlertBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
+        if NS.Detector and NS.Detector.TriggerTestWatchAlert then
+            NS.Detector:TriggerTestWatchAlert()
+        end
+    end)
+
+    local forceSyncBtn = SafeCreateFrame("Button", nil, stickyBar, "UIPanelButtonTemplate")
+    forceSyncBtn:SetSize(124, 22)
+    forceSyncBtn:SetPoint("LEFT", testWatchAlertBtn, "RIGHT", 8, 0)
     if forceSyncBtn.SetText then
         forceSyncBtn:SetText("Force Guild Sync")
     end
     forceSyncBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
         if NS.Comm and NS.Comm.RequestSync then
             local sent = NS.Comm:RequestSync(true)
             if NS.Print then
@@ -1141,16 +2405,33 @@ local function BuildSettingsView(contentArea)
         end
     end)
 
-    local syncStatusText = panelBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    syncStatusText:SetPoint("TOPLEFT", testAlertBtn, "BOTTOMLEFT", 2, -10)
-    syncStatusText:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, -316)
+    local syncStatusText = stickyBar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    syncStatusText:SetPoint("TOPLEFT", stickyBar, "TOPLEFT", 12, -35)
+    syncStatusText:SetPoint("TOPRIGHT", stickyBar, "TOPRIGHT", -12, -35)
     syncStatusText:SetJustifyH("LEFT")
+    syncStatusText:SetWordWrap(false)
     syncStatusText:SetTextColor(0.75, 0.77, 0.82)
     syncStatusText:SetText("Guild Sync: 0 peers seen  |  Last sync: Never")
 
     mainFrame.settingsView = settingsView
+    mainFrame.settingsScrollFrame = settingsScrollFrame
+    mainFrame.settingsScrollChild = settingsScrollChild
+    mainFrame.settingsSec1 = sec1
+    mainFrame.settingsSec2 = sec2
+    mainFrame.settingsSec3 = sec3
+    mainFrame.settingsStickyBar = stickyBar
     mainFrame.openWorldNote = openWorldNote
+    mainFrame.kosSoundRow = kosSoundRow
+    mainFrame.kosSoundDropdown = kosSoundRow.soundDropdown
+    mainFrame.kosChannelDropdown = kosSoundRow.channelDropdown
+    mainFrame.watchSoundRow = watchSoundRow
+    mainFrame.watchSoundDropdown = watchSoundRow.soundDropdown
+    mainFrame.watchChannelDropdown = watchSoundRow.channelDropdown
+    mainFrame.testKosAlertBtn = testKosAlertBtn
+    mainFrame.testWatchAlertBtn = testWatchAlertBtn
+    mainFrame.forceSyncBtn = forceSyncBtn
     mainFrame.syncStatusText = syncStatusText
+    mainFrame.settingCheckboxes = settingCheckboxes
 end
 
 local function BuildCommandsView(contentArea)
@@ -1162,8 +2443,18 @@ local function BuildCommandsView(contentArea)
     panelBg:SetAllPoints(commandsView)
     ApplyBackdrop(panelBg, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
-    local cmdHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    cmdHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -12)
+    local cmdScrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSCommandsScrollFrame", panelBg, "UIPanelScrollFrameTemplate")
+    cmdScrollFrame:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 6, -6)
+    cmdScrollFrame:SetPoint("BOTTOMRIGHT", panelBg, "BOTTOMRIGHT", -26, 6)
+
+    local cmdScrollChild = CreateFrame("Frame", nil, cmdScrollFrame)
+    cmdScrollChild:SetSize(376, 360)
+    if cmdScrollFrame.SetScrollChild then
+        cmdScrollFrame:SetScrollChild(cmdScrollChild)
+    end
+
+    local cmdHeader = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    cmdHeader:SetPoint("TOPLEFT", cmdScrollChild, "TOPLEFT", 10, -8)
     cmdHeader:SetTextColor(1.0, 0.82, 0.0)
     cmdHeader:SetText("Slash Commands")
 
@@ -1174,60 +2465,51 @@ local function BuildCommandsView(contentArea)
         { "/gkos add <First Last>", "Add a player by name to Kill on Sight" },
         { "/gkos watch", "Add your player target (any faction) to Watch List" },
         { "/gkos watch <First Last>", "Add a player by name to Watch List" },
+        { "/gkos reset", "Reset Recent Sightings window position" },
     }
 
-    local y = -34
+    local commandRows = {}
     for i = 1, #commandsList do
         local item = commandsList[i]
-        local cmdText = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-        cmdText:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y)
-        cmdText:SetWidth(164)
+        local cmdText = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        cmdText:SetWidth(160)
         cmdText:SetJustifyH("LEFT")
+        cmdText:SetWordWrap(false)
         cmdText:SetTextColor(1.0, 0.88, 0.42)
         cmdText:SetText(item[1])
 
-        local descText = panelBg:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-        descText:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 178, y)
-        descText:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -12, y)
+        local descText = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
         descText:SetJustifyH("LEFT")
         descText:SetWordWrap(true)
         descText:SetTextColor(0.86, 0.86, 0.84)
         descText:SetText(item[2])
 
-        y = y - 22
+        commandRows[i] = { cmdText = cmdText, descText = descText }
     end
 
-    local divider = panelBg:CreateTexture(nil, "ARTWORK")
+    local divider = cmdScrollChild:CreateTexture(nil, "ARTWORK")
     divider:SetHeight(1)
-    divider:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y - 6)
-    divider:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, y - 6)
     divider:SetColorTexture(0.65, 0.54, 0.24, 0.45)
 
-    local cooldownHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    cooldownHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y - 16)
+    local cooldownHeader = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     cooldownHeader:SetTextColor(1.0, 0.82, 0.0)
-    cooldownHeader:SetText("Alerts & Cooldowns")
+    cooldownHeader:SetText("Alerts, Sightings & Group Notices")
 
-    local cooldownBody = panelBg:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    cooldownBody:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y - 36)
-    cooldownBody:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, y - 36)
+    local cooldownBody = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     cooldownBody:SetJustifyH("LEFT")
     cooldownBody:SetWordWrap(true)
     cooldownBody:SetTextColor(0.82, 0.83, 0.86)
     cooldownBody:SetText(
-        "• KoS detections trigger a UI alert at most once every 5 minutes per player and once every 1 minute overall.\n"
-        .. "• Watched players never show a UI alert or appear in Recent Sightings (optional sound only).\n"
-        .. "• Recent Sightings clear players after 30s and allow click-to-target outside combat."
+        "• KoS and Watch List detection alerts trigger at most once every 5 minutes per player and once every 1 minute overall (with optional sanctuary/neutral city mute).\n"
+        .. "• Recent Sightings clear players after 30s, allow click-to-target outside combat, and provide an on-frame Lock Position toggle (use /gkos reset to restore default position).\n"
+        .. "• Party/Raid Watch List notifications run everywhere (open world, battlegrounds, and instances) to quietly notify you in chat when a group member is on the Watch List."
     )
 
-    local permHeader = panelBg:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    permHeader:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y - 102)
+    local permHeader = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     permHeader:SetTextColor(1.0, 0.82, 0.0)
     permHeader:SetText("Permissions & Guild Sync")
 
-    local permBody = panelBg:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    permBody:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, y - 122)
-    permBody:SetPoint("TOPRIGHT", panelBg, "TOPRIGHT", -14, y - 122)
+    local permBody = cmdScrollChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     permBody:SetJustifyH("LEFT")
     permBody:SetWordWrap(true)
     permBody:SetTextColor(0.82, 0.83, 0.86)
@@ -1238,7 +2520,19 @@ local function BuildCommandsView(contentArea)
     )
 
     mainFrame.commandsView = commandsView
+    mainFrame.commandsScrollFrame = cmdScrollFrame
+    mainFrame.commandsScrollChild = cmdScrollChild
+    mainFrame.commandRows = commandRows
+    mainFrame.cmdDivider = divider
+    mainFrame.cmdCooldownHeader = cooldownHeader
+    mainFrame.cmdCooldownBody = cooldownBody
+    mainFrame.cmdPermHeader = permHeader
+    mainFrame.cmdPermBody = permBody
 end
+
+--------------------------------------------------------------------------------
+-- Main Frame Creation & Lifecycle
+--------------------------------------------------------------------------------
 
 local function EnsureMainFrame()
     if mainFrame then
@@ -1249,14 +2543,31 @@ local function EnsureMainFrame()
     if not mainFrame then
         return nil
     end
-    mainFrame:SetSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+
+    mainFrame:SetSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
     mainFrame:SetFrameStrata("MEDIUM")
     mainFrame:SetFrameLevel(20)
     mainFrame:SetMovable(true)
     mainFrame:EnableMouse(true)
     mainFrame:SetClampedToScreen(true)
+
+    if mainFrame.SetResizable then
+        mainFrame:SetResizable(true)
+    end
+    if mainFrame.SetResizeBounds then
+        mainFrame:SetResizeBounds(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MAX_WINDOW_HEIGHT)
+    else
+        if mainFrame.SetMinResize then
+            mainFrame:SetMinResize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+        end
+        if mainFrame.SetMaxResize then
+            mainFrame:SetMaxResize(MAX_WINDOW_WIDTH, MAX_WINDOW_HEIGHT)
+        end
+    end
+
     mainFrame:RegisterForDrag("LeftButton")
     mainFrame:SetScript("OnDragStart", function(self)
+        CloseActiveDropdown()
         self:StartMoving()
     end)
     mainFrame:SetScript("OnDragStop", function(self)
@@ -1314,10 +2625,11 @@ local function EnsureMainFrame()
     end
     closeBtn:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -4, -4)
     closeBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
         mainFrame:Hide()
     end)
 
-    -- Left-side vertical navigation panel
+    -- Left-side fixed-width vertical navigation panel (138px)
     local sidebar = SafeCreateFrame("Frame", nil, mainFrame, BACKDROP_TEMPLATE)
     sidebar:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 12, -46)
     sidebar:SetPoint("BOTTOMLEFT", mainFrame, "BOTTOMLEFT", 12, 12)
@@ -1359,7 +2671,7 @@ local function EnsureMainFrame()
     footerPeerText:SetText("Sync: 0 peers")
     mainFrame.footerPeerText = footerPeerText
 
-    -- Right content area
+    -- Right fluid-stretch content area
     local contentArea = CreateFrame("Frame", nil, mainFrame)
     contentArea:SetPoint("TOPLEFT", sidebar, "TOPRIGHT", 10, 0)
     contentArea:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -12, 12)
@@ -1369,11 +2681,60 @@ local function EnsureMainFrame()
     BuildSettingsView(contentArea)
     BuildCommandsView(contentArea)
 
+    -- Bottom-right resize grip button
+    local resizeGrip = CreateFrame("Button", nil, mainFrame)
+    resizeGrip:SetSize(16, 16)
+    resizeGrip:SetPoint("BOTTOMRIGHT", mainFrame, "BOTTOMRIGHT", -5, 5)
+    if resizeGrip.SetFrameLevel and mainFrame.GetFrameLevel then
+        resizeGrip:SetFrameLevel((mainFrame:GetFrameLevel() or 20) + 12)
+    end
+    if resizeGrip.SetNormalTexture then
+        resizeGrip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
+    end
+    if resizeGrip.SetHighlightTexture then
+        resizeGrip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
+    end
+    if resizeGrip.SetPushedTexture then
+        resizeGrip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
+    end
+    resizeGrip:SetScript("OnMouseDown", function(_, button)
+        if button == "LeftButton" and mainFrame.StartSizing then
+            CloseActiveDropdown()
+            mainFrame:StartSizing("BOTTOMRIGHT")
+        end
+    end)
+    resizeGrip:SetScript("OnMouseUp", function()
+        if mainFrame.StopMovingOrSizing then
+            mainFrame:StopMovingOrSizing()
+        end
+        SaveMainSize()
+        SaveMainPosition()
+        UpdateFluidLayout()
+    end)
+    mainFrame.resizeGrip = resizeGrip
+
+    RestoreMainSize()
     RestoreMainPosition()
 
+    mainFrame:SetScript("OnSizeChanged", function(self)
+        if not self or not self:IsShown() or isUpdatingLayout then
+            return
+        end
+        CloseActiveDropdown()
+        UpdateFluidLayout()
+    end)
     mainFrame:SetScript("OnShow", function()
+        UpdateFluidLayout()
         UI:Refresh()
     end)
+    mainFrame:SetScript("OnHide", function()
+        CloseActiveDropdown()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+
+    UpdateFluidLayout()
 
     return mainFrame
 end
@@ -1405,6 +2766,7 @@ function UI:Show(tabName)
 end
 
 function UI:Hide()
+    CloseActiveDropdown()
     if mainFrame then
         mainFrame:Hide()
     end

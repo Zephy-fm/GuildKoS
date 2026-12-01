@@ -7,15 +7,29 @@ local MAX_ZONE_LEN = 32
 
 local DEFAULT_SETTINGS = {
     showRecentSightings = false,
+    showWatchedInSightings = false,
+    showSameFactionWatchInSightings = false,
+    autoHideSightingsEmpty = false,
     lockSightings = false,
     kosAlertEnabled = true,
+    muteKosInSanctuary = false,
     kosAlertSound = true,
+    kosSoundName = "Raid Warning",
+    kosSoundChannel = "Master",
+    watchAlertEnabled = false,
+    watchAlertSameFaction = false,
+    muteWatchInSanctuary = false,
     watchAlertSound = false,
+    watchSoundName = "Map Ping",
+    watchSoundChannel = "Master",
+    notifyGroupWatch = true,
     showKillAnnouncements = true,
     showMinimapButton = true,
     minimapAngle = 225,
     sightingsPos = nil,
     mainFramePos = nil,
+    mainFrameSize = nil,
+    listSortMode = "newest",
 }
 
 local function EnsureDBStructure()
