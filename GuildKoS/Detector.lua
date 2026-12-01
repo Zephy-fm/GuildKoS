@@ -12,6 +12,9 @@ local lastWatchAlertGlobal = nil
 local lastOutboundKill = {}
 local lastKillAnnounced = {}
 local pendingKills = {}
+local seenAliveInCombat = {}
+
+local ALIVE_KILL_WINDOW = 20
 
 local cleanupTicker = nil
 local eventFrame = nil
@@ -22,6 +25,17 @@ local honorGainPatterns = nil
 
 local function IsSecret(value)
     return type(issecretvalue) == "function" and issecretvalue(value)
+end
+
+local function SafeRegisterEvent(frame, eventName)
+    if NS.SafeRegisterEvent then
+        return NS.SafeRegisterEvent(frame, eventName)
+    end
+    if not frame or type(frame.RegisterEvent) ~= "function" or type(eventName) ~= "string" or eventName == "" then
+        return false
+    end
+    local ok = pcall(frame.RegisterEvent, frame, eventName)
+    return ok == true
 end
 
 local function IsOpenWorld()
@@ -103,6 +117,12 @@ local function CleanupExpiredSightings()
         if not sighting.expiresAt or sighting.expiresAt <= now then
             recentSightings[key] = nil
             removed = true
+        end
+    end
+
+    for key, seenAt in pairs(seenAliveInCombat) do
+        if (now - seenAt) > ALIVE_KILL_WINDOW then
+            seenAliveInCombat[key] = nil
         end
     end
 
@@ -322,66 +342,88 @@ local function HandleDetectedEntry(entry, classFile)
     end
 end
 
-local function ScanUnit(unit)
-    if not IsOpenWorld() then
-        return
-    end
-    if IsSecret(unit) or type(unit) ~= "string" or unit == "" then
-        return
-    end
-    if not (NS.DB and NS.DB.GetEntry) then
-        return
-    end
+local function IsNameplateUnit(unit)
+    return type(unit) == "string" and not IsSecret(unit) and string.match(unit, "^nameplate%d+$") ~= nil
+end
 
-    if type(UnitExists) ~= "function" or type(UnitIsPlayer) ~= "function" then
-        return
+local function IsAliveTrackableUnit(unit)
+    if type(unit) ~= "string" or IsSecret(unit) then
+        return false
     end
+    return unit == "target" or unit == "mouseover" or IsNameplateUnit(unit)
+end
 
-    local okExists, exists = pcall(UnitExists, unit)
-    if not okExists or IsSecret(exists) or not exists then
-        return
+local function IsKillObserveUnit(unit)
+    if type(unit) ~= "string" or IsSecret(unit) then
+        return false
     end
+    return unit == "target" or IsNameplateUnit(unit)
+end
 
-    local okPlayer, isPlayer = pcall(UnitIsPlayer, unit)
-    if not okPlayer or IsSecret(isPlayer) or not isPlayer then
-        return
+local function IsPlayerInCombat()
+    if type(InCombatLockdown) ~= "function" then
+        return false
     end
+    local ok, inCombat = pcall(InCombatLockdown)
+    if not ok or IsSecret(inCombat) then
+        return false
+    end
+    return inCombat == true
+end
 
-    local normName = nil
-    if type(UnitName) == "function" then
-        local okName, rawName = pcall(UnitName, unit)
-        if okName and type(rawName) == "string" and not IsSecret(rawName) then
-            normName = NS.NormalizeName(rawName)
-        end
-    elseif NS.GetUnitNameNormalized then
-        local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
-        if okNorm and type(value) == "string" and not IsSecret(value) then
-            normName = value
-        end
-    end
-    if not normName then
-        return
-    end
+local function IsUnitHostile(unit)
+    local checkedAny = false
 
-    local key = NS.NameKey(normName)
-    if not key then
-        return
-    end
-
-    local entry = NS.DB:GetEntry(key)
-    if not entry then
-        return
-    end
-
-    local classFile = nil
-    if type(UnitClass) == "function" then
-        local okClass, _, cf = pcall(UnitClass, unit)
-        if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
-            classFile = cf
+    if type(UnitIsFriend) == "function" then
+        local ok, isFriend = pcall(UnitIsFriend, "player", unit)
+        if ok and not IsSecret(isFriend) and isFriend then
+            return false
         end
     end
 
-    HandleDetectedEntry(entry, classFile)
+    if type(UnitCanAttack) == "function" then
+        local ok, canAttack = pcall(UnitCanAttack, "player", unit)
+        if ok and not IsSecret(canAttack) and type(canAttack) == "boolean" then
+            checkedAny = true
+            if canAttack then
+                return true
+            end
+        end
+    end
+
+    if type(UnitIsEnemy) == "function" then
+        local ok, isEnemy = pcall(UnitIsEnemy, "player", unit)
+        if ok and not IsSecret(isEnemy) and type(isEnemy) == "boolean" then
+            checkedAny = true
+            if isEnemy then
+                return true
+            end
+        end
+    end
+
+    return not checkedAny
+end
+
+local function IsUnitAlive(unit)
+    if type(UnitIsDeadOrGhost) ~= "function" then
+        return false
+    end
+    local ok, deadOrGhost = pcall(UnitIsDeadOrGhost, unit)
+    if not ok or IsSecret(deadOrGhost) then
+        return false
+    end
+    return deadOrGhost == false
+end
+
+local function IsUnitDead(unit)
+    if type(UnitIsDead) ~= "function" then
+        return false
+    end
+    local ok, isDead = pcall(UnitIsDead, unit)
+    if not ok or IsSecret(isDead) then
+        return false
+    end
+    return isDead == true
 end
 
 local function RecordDirectKill(victimRawName)
@@ -430,19 +472,117 @@ local function RecordDirectKill(victimRawName)
     Detector:HandleIncomingKill(entry.name, playerName, playerClass, zone)
 end
 
-local function HandleHostileDeathChat(msg)
-    if IsSecret(msg) or type(msg) ~= "string" then
+local function ObserveKoSLifeState(unit, entry)
+    if not IsOpenWorld() then
+        return
+    end
+    if not entry or entry.listType ~= NS.LIST_KOS then
+        return
+    end
+    if not IsAliveTrackableUnit(unit) then
         return
     end
 
-    if not selfKillPattern then
-        selfKillPattern = BuildSelfKillPattern()
+    local now = Now()
+    local key = entry.key
+
+    if IsUnitDead(unit) then
+        local seenAt = seenAliveInCombat[key]
+        if seenAt then
+            seenAliveInCombat[key] = nil
+            if (now - seenAt) <= ALIVE_KILL_WINDOW then
+                RecordDirectKill(entry.name)
+            end
+        end
+        return
     end
 
-    local victimName = string.match(msg, selfKillPattern)
-    if victimName and victimName ~= "" then
-        RecordDirectKill(victimName)
+    if IsUnitHostile(unit) and IsUnitAlive(unit) and (IsPlayerInCombat() or unit == "target") then
+        seenAliveInCombat[key] = now
     end
+end
+
+local function ResolveUnitEntry(unit)
+    if IsSecret(unit) or type(unit) ~= "string" or unit == "" then
+        return nil
+    end
+    if not (NS.DB and NS.DB.GetEntry) then
+        return nil
+    end
+    if type(UnitExists) ~= "function" or type(UnitIsPlayer) ~= "function" then
+        return nil
+    end
+
+    local okExists, exists = pcall(UnitExists, unit)
+    if not okExists or IsSecret(exists) or not exists then
+        return nil
+    end
+
+    local okPlayer, isPlayer = pcall(UnitIsPlayer, unit)
+    if not okPlayer or IsSecret(isPlayer) or not isPlayer then
+        return nil
+    end
+
+    local normName = nil
+    if type(UnitName) == "function" then
+        local okName, rawName = pcall(UnitName, unit)
+        if okName and type(rawName) == "string" and not IsSecret(rawName) then
+            normName = NS.NormalizeName(rawName)
+        end
+    elseif NS.GetUnitNameNormalized then
+        local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
+        if okNorm and type(value) == "string" and not IsSecret(value) then
+            normName = value
+        end
+    end
+    if not normName then
+        return nil
+    end
+
+    local key = NS.NameKey(normName)
+    if not key then
+        return nil
+    end
+
+    return NS.DB:GetEntry(key)
+end
+
+local function ScanUnit(unit)
+    if not IsOpenWorld() then
+        return
+    end
+
+    local entry = ResolveUnitEntry(unit)
+    if not entry then
+        return
+    end
+
+    local classFile = nil
+    if type(UnitClass) == "function" then
+        local okClass, _, cf = pcall(UnitClass, unit)
+        if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
+            classFile = cf
+        end
+    end
+
+    HandleDetectedEntry(entry, classFile)
+    ObserveKoSLifeState(unit, entry)
+end
+
+local function CheckUnitHealthOrFlags(unit)
+    if not IsOpenWorld() then
+        return
+    end
+    if not IsKillObserveUnit(unit) then
+        return
+    end
+
+    local entry = ResolveUnitEntry(unit)
+    if not entry or entry.listType ~= NS.LIST_KOS then
+        return
+    end
+
+    ObserveKoSLifeState(unit, entry)
 end
 
 local function HandleHonorGainChat(msg)
@@ -461,10 +601,30 @@ local function HandleHonorGainChat(msg)
             return
         end
     end
+
+    if not selfKillPattern then
+        selfKillPattern = BuildSelfKillPattern()
+    end
+
+    local slainName = string.match(msg, selfKillPattern)
+    if slainName and slainName ~= "" then
+        RecordDirectKill(slainName)
+    end
 end
 
 local function OnListUpdated()
-    if next(recentSightings) == nil or not (NS.DB and NS.DB.GetEntry) then
+    if not (NS.DB and NS.DB.GetEntry) then
+        return
+    end
+
+    for key in pairs(seenAliveInCombat) do
+        local entry = NS.DB:GetEntry(key)
+        if not entry or entry.listType ~= NS.LIST_KOS then
+            seenAliveInCombat[key] = nil
+        end
+    end
+
+    if next(recentSightings) == nil then
         return
     end
 
@@ -499,6 +659,7 @@ local function OnWorldStateChanged(isOpenWorld)
     end
     if not isOpenWorld then
         recentSightings = {}
+        seenAliveInCombat = {}
         StopCleanupTicker()
         RefreshSightingsUI(true)
     end
@@ -520,9 +681,9 @@ local function OnEvent(_, event, arg1)
                 ScanUnit(arg1 .. "target")
             end
         end
-    elseif event == "CHAT_MSG_COMBAT_HOSTILE_DEATH" then
-        HandleHostileDeathChat(arg1)
-    elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" then
+    elseif event == "UNIT_HEALTH" or event == "UNIT_FLAGS" then
+        CheckUnitHealthOrFlags(arg1)
+    elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" or event == "CHAT_MSG_SYSTEM" then
         HandleHonorGainChat(arg1)
     end
 end
@@ -664,12 +825,14 @@ function Detector:Init()
 
     eventFrame = CreateFrame("Frame")
     eventFrame:SetScript("OnEvent", OnEvent)
-    eventFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
-    eventFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
-    eventFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
-    eventFrame:RegisterEvent("UNIT_TARGET")
-    eventFrame:RegisterEvent("CHAT_MSG_COMBAT_HOSTILE_DEATH")
-    eventFrame:RegisterEvent("CHAT_MSG_COMBAT_HONOR_GAIN")
+    SafeRegisterEvent(eventFrame, "UPDATE_MOUSEOVER_UNIT")
+    SafeRegisterEvent(eventFrame, "PLAYER_TARGET_CHANGED")
+    SafeRegisterEvent(eventFrame, "NAME_PLATE_UNIT_ADDED")
+    SafeRegisterEvent(eventFrame, "UNIT_TARGET")
+    SafeRegisterEvent(eventFrame, "UNIT_HEALTH")
+    SafeRegisterEvent(eventFrame, "UNIT_FLAGS")
+    SafeRegisterEvent(eventFrame, "CHAT_MSG_SYSTEM")
+    SafeRegisterEvent(eventFrame, "CHAT_MSG_COMBAT_HONOR_GAIN")
 
     if NS.RegisterCallback then
         NS.RegisterCallback("LIST_UPDATED", OnListUpdated)

@@ -594,9 +594,20 @@ local function HandleAddonMessage(prefix, message, channel, sender)
     end
 end
 
+local function SafeRegisterEvent(frame, eventName)
+    if NS.SafeRegisterEvent then
+        return NS.SafeRegisterEvent(frame, eventName)
+    end
+    if not frame or type(frame.RegisterEvent) ~= "function" or type(eventName) ~= "string" or eventName == "" then
+        return false
+    end
+    local ok = pcall(frame.RegisterEvent, frame, eventName)
+    return ok == true
+end
+
 function NS.Comm:Init()
     RegisterPrefix(NS.COMM_PREFIX)
-    commFrame:RegisterEvent("CHAT_MSG_ADDON")
+    SafeRegisterEvent(commFrame, "CHAT_MSG_ADDON")
     commFrame:SetScript("OnEvent", function(_, event, prefix, message, channel, sender)
         if event == "CHAT_MSG_ADDON" then
             HandleAddonMessage(prefix, message, channel, sender)

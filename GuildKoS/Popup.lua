@@ -43,8 +43,29 @@ local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     end
 end
 
+local function SafeCreateFrame(frameType, name, parent, template)
+    if template then
+        local ok, created = pcall(CreateFrame, frameType, name, parent, template)
+        if ok and created then
+            return created
+        end
+    end
+    return CreateFrame(frameType, name, parent)
+end
+
+local function ApplyEditBoxFont(editBox)
+    if not editBox or not editBox.SetFontObject then
+        return
+    end
+    local fontObj = ChatFontNormal or GameFontHighlight or "ChatFontNormal"
+    local ok = pcall(editBox.SetFontObject, editBox, fontObj)
+    if not ok then
+        pcall(editBox.SetFontObject, editBox, "ChatFontNormal")
+    end
+end
+
 local function FormatTargetDisplay(name, classFile, listType)
-    if classFile and classFile ~= "" then
+    if classFile and classFile ~= "" and NS.ColorByClass then
         return NS.ColorByClass(name, classFile)
     end
     if listType == NS.LIST_KOS then
@@ -167,7 +188,10 @@ local function EnsureFrame()
         return frame
     end
 
-    frame = CreateFrame("Frame", "GuildKoSPopupFrame", UIParent, BACKDROP_TEMPLATE)
+    frame = SafeCreateFrame("Frame", "GuildKoSPopupFrame", UIParent, BACKDROP_TEMPLATE)
+    if not frame then
+        return nil
+    end
     frame:SetSize(376, 254)
     frame:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
     frame:SetFrameStrata("DIALOG")
@@ -216,7 +240,10 @@ local function EnsureFrame()
     frame.titleText = titleText
 
     -- Close button
-    local closeBtn = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
+    local closeBtn = SafeCreateFrame("Button", nil, frame, "UIPanelCloseButton")
+    if closeBtn.GetWidth and (closeBtn:GetWidth() or 0) <= 0 and closeBtn.SetSize then
+        closeBtn:SetSize(24, 24)
+    end
     closeBtn:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -4, -4)
     closeBtn:SetScript("OnClick", function()
         frame:Hide()
@@ -230,7 +257,7 @@ local function EnsureFrame()
     frame.targetHeader = targetHeader
 
     -- Read-only target name display (when prefilled or editing)
-    local targetDisplayBg = CreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
+    local targetDisplayBg = SafeCreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
     targetDisplayBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -62)
     targetDisplayBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -62)
     targetDisplayBg:SetHeight(26)
@@ -244,7 +271,7 @@ local function EnsureFrame()
     frame.targetNameText = targetNameText
 
     -- Editable target name input (when no prefillName is provided)
-    local nameBoxBg = CreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
+    local nameBoxBg = SafeCreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
     nameBoxBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -62)
     nameBoxBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -62)
     nameBoxBg:SetHeight(26)
@@ -254,7 +281,7 @@ local function EnsureFrame()
     local nameBox = CreateFrame("EditBox", nil, nameBoxBg)
     nameBox:SetPoint("TOPLEFT", nameBoxBg, "TOPLEFT", 8, -4)
     nameBox:SetPoint("BOTTOMRIGHT", nameBoxBg, "BOTTOMRIGHT", -8, 4)
-    nameBox:SetFontObject(ChatFontNormal)
+    ApplyEditBoxFont(nameBox)
     nameBox:SetAutoFocus(false)
     nameBox:SetMaxLetters(64)
     nameBox:SetTextColor(1, 1, 1)
@@ -305,7 +332,7 @@ local function EnsureFrame()
     frame.charCountText = charCountText
 
     -- Reason inset container
-    local reasonBg = CreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
+    local reasonBg = SafeCreateFrame("Frame", nil, frame, BACKDROP_TEMPLATE)
     reasonBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 18, -114)
     reasonBg:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -18, -114)
     reasonBg:SetHeight(72)
@@ -315,7 +342,7 @@ local function EnsureFrame()
     local reasonBox = CreateFrame("EditBox", nil, reasonBg)
     reasonBox:SetPoint("TOPLEFT", reasonBg, "TOPLEFT", 8, -7)
     reasonBox:SetPoint("BOTTOMRIGHT", reasonBg, "BOTTOMRIGHT", -8, 7)
-    reasonBox:SetFontObject(ChatFontNormal)
+    ApplyEditBoxFont(reasonBox)
     reasonBox:SetMultiLine(true)
     reasonBox:SetAutoFocus(false)
     reasonBox:SetMaxLetters(NS.MAX_REASON_LEN or 140)
@@ -356,7 +383,7 @@ local function EnsureFrame()
     frame.errorText = errorText
 
     -- Buttons
-    local confirmBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    local confirmBtn = SafeCreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     confirmBtn:SetSize(124, 24)
     confirmBtn:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -18, 16)
     confirmBtn:SetScript("OnClick", function()
@@ -364,10 +391,12 @@ local function EnsureFrame()
     end)
     frame.confirmBtn = confirmBtn
 
-    local cancelBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+    local cancelBtn = SafeCreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
     cancelBtn:SetSize(90, 24)
     cancelBtn:SetPoint("RIGHT", confirmBtn, "LEFT", -8, 0)
-    cancelBtn:SetText("Cancel")
+    if cancelBtn.SetText then
+        cancelBtn:SetText("Cancel")
+    end
     cancelBtn:SetScript("OnClick", function()
         frame:Hide()
     end)
@@ -405,6 +434,9 @@ function Popup:OpenAdd(listType, prefillName, prefillClass)
     end
 
     local f = EnsureFrame()
+    if not f then
+        return
+    end
     local resolvedType = (listType == NS.LIST_WATCH) and NS.LIST_WATCH or NS.LIST_KOS
     local normalized = (prefillName and NS.NormalizeName) and NS.NormalizeName(prefillName) or nil
 
@@ -466,6 +498,9 @@ function Popup:OpenEdit(entry)
     end
 
     local f = EnsureFrame()
+    if not f then
+        return
+    end
     local resolvedType = (entry.listType == NS.LIST_WATCH) and NS.LIST_WATCH or NS.LIST_KOS
 
     state.mode = "EDIT"

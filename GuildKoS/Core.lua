@@ -26,6 +26,15 @@ end
 
 NS.IsSecretValue = IsSecretValue
 
+-- Safely register a frame event without throwing on client builds that lack the event
+function NS.SafeRegisterEvent(frame, eventName)
+    if not frame or type(frame.RegisterEvent) ~= "function" or type(eventName) ~= "string" or eventName == "" then
+        return false
+    end
+    local ok = pcall(frame.RegisterEvent, frame, eventName)
+    return ok == true
+end
+
 -- Normalize character name:
 -- - strips -Realm suffix
 -- - trims leading/trailing whitespace
@@ -346,11 +355,11 @@ local function ScheduleSync(delay)
     end
 end
 
-lifecycleFrame:RegisterEvent("ADDON_LOADED")
-lifecycleFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
-lifecycleFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-lifecycleFrame:RegisterEvent("PLAYER_GUILD_UPDATE")
-lifecycleFrame:RegisterEvent("GUILD_ROSTER_UPDATE")
+NS.SafeRegisterEvent(lifecycleFrame, "ADDON_LOADED")
+NS.SafeRegisterEvent(lifecycleFrame, "PLAYER_ENTERING_WORLD")
+NS.SafeRegisterEvent(lifecycleFrame, "ZONE_CHANGED_NEW_AREA")
+NS.SafeRegisterEvent(lifecycleFrame, "PLAYER_GUILD_UPDATE")
+NS.SafeRegisterEvent(lifecycleFrame, "GUILD_ROSTER_UPDATE")
 
 lifecycleFrame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" then
@@ -363,20 +372,24 @@ lifecycleFrame:SetScript("OnEvent", function(_, event, arg1)
         initialized = true
 
         local modules = {
-            NS.DB,
-            NS.Comm,
-            NS.Detector,
-            NS.Tooltip,
-            NS.Popup,
-            NS.Sightings,
-            NS.UI,
-            NS.Minimap,
-            NS.Commands,
+            { name = "DB", mod = NS.DB },
+            { name = "Commands", mod = NS.Commands },
+            { name = "Comm", mod = NS.Comm },
+            { name = "Detector", mod = NS.Detector },
+            { name = "Tooltip", mod = NS.Tooltip },
+            { name = "Popup", mod = NS.Popup },
+            { name = "Sightings", mod = NS.Sightings },
+            { name = "UI", mod = NS.UI },
+            { name = "Minimap", mod = NS.Minimap },
         }
         for i = 1, #modules do
-            local mod = modules[i]
+            local entry = modules[i]
+            local mod = entry.mod
             if mod and mod.Init then
-                mod:Init()
+                local ok, err = pcall(mod.Init, mod)
+                if not ok then
+                    NS.Print("Init error (" .. entry.name .. "): " .. tostring(err))
+                end
             end
         end
     elseif event == "PLAYER_ENTERING_WORLD" then

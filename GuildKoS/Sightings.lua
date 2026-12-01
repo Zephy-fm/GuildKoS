@@ -64,6 +64,17 @@ local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     end
 end
 
+local function SafeRegisterEvent(targetFrame, eventName)
+    if NS.SafeRegisterEvent then
+        return NS.SafeRegisterEvent(targetFrame, eventName)
+    end
+    if not targetFrame or type(targetFrame.RegisterEvent) ~= "function" or type(eventName) ~= "string" or eventName == "" then
+        return false
+    end
+    local ok = pcall(targetFrame.RegisterEvent, targetFrame, eventName)
+    return ok == true
+end
+
 local function IsLockedDown()
     return type(InCombatLockdown) == "function" and InCombatLockdown()
 end
@@ -478,7 +489,9 @@ local function EnsureAlertFrame()
     detailText:SetPoint("RIGHT", alertFrame, "RIGHT", -18, 0)
     detailText:SetJustifyH("CENTER")
     detailText:SetWordWrap(true)
-    detailText:SetMaxLines(2)
+    if detailText.SetMaxLines then
+        detailText:SetMaxLines(2)
+    end
     alertFrame.detailText = detailText
 
     alertFrame:SetScript("OnUpdate", function(self, elapsed)
@@ -672,8 +685,8 @@ function Sightings:Init()
     EnsureAlertFrame()
 
     combatFrame = CreateFrame("Frame")
-    combatFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
-    combatFrame:RegisterEvent("PLAYER_REGEN_DISABLED")
+    SafeRegisterEvent(combatFrame, "PLAYER_REGEN_ENABLED")
+    SafeRegisterEvent(combatFrame, "PLAYER_REGEN_DISABLED")
     combatFrame:SetScript("OnEvent", function(_, event)
         if event == "PLAYER_REGEN_DISABLED" then
             if isDragging and sightingsFrame then

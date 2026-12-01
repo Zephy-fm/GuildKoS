@@ -67,6 +67,27 @@ local function ApplyBackdrop(target, backdrop, r, g, b, a, br, bg, bb, ba)
     end
 end
 
+local function SafeCreateFrame(frameType, name, parent, template)
+    if template then
+        local ok, created = pcall(CreateFrame, frameType, name, parent, template)
+        if ok and created then
+            return created
+        end
+    end
+    return CreateFrame(frameType, name, parent)
+end
+
+local function ApplyEditBoxFont(editBox)
+    if not editBox or not editBox.SetFontObject then
+        return
+    end
+    local fontObj = ChatFontNormal or GameFontHighlight or "ChatFontNormal"
+    local ok = pcall(editBox.SetFontObject, editBox, fontObj)
+    if not ok then
+        pcall(editBox.SetFontObject, editBox, "ChatFontNormal")
+    end
+end
+
 local function GetSettingsSafe()
     if NS.DB and NS.DB.GetSettings then
         return NS.DB:GetSettings()
@@ -351,7 +372,7 @@ local function AcquireRow(parent, index)
         return row
     end
 
-    row = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    row = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
     row:SetHeight(ROW_HEIGHT)
     row:EnableMouse(true)
 
@@ -379,10 +400,12 @@ local function AcquireRow(parent, index)
     row.dot = dot
 
     -- Action buttons on the right (shown only when CanEditEntry is true)
-    local removeBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    local removeBtn = SafeCreateFrame("Button", nil, row, "UIPanelButtonTemplate")
     removeBtn:SetSize(58, 22)
     removeBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-    removeBtn:SetText("Remove")
+    if removeBtn.SetText then
+        removeBtn:SetText("Remove")
+    end
     removeBtn:SetScript("OnClick", function()
         if row.entry and StaticPopup_Show then
             StaticPopup_Show("GUILDKOS_CONFIRM_DELETE", row.entry.name or "this player", nil, row.entry)
@@ -390,10 +413,12 @@ local function AcquireRow(parent, index)
     end)
     row.removeBtn = removeBtn
 
-    local editBtn = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    local editBtn = SafeCreateFrame("Button", nil, row, "UIPanelButtonTemplate")
     editBtn:SetSize(46, 22)
     editBtn:SetPoint("RIGHT", removeBtn, "LEFT", -4, 0)
-    editBtn:SetText("Edit")
+    if editBtn.SetText then
+        editBtn:SetText("Edit")
+    end
     editBtn:SetScript("OnClick", function()
         if row.entry and NS.Popup and NS.Popup.OpenEdit then
             NS.Popup:OpenEdit(row.entry)
@@ -465,7 +490,7 @@ local function AcquireHistoryDrawer(parent, index)
         return drawer
     end
 
-    drawer = CreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    drawer = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
     ApplyBackdrop(drawer, HISTORY_BACKDROP, 0.04, 0.04, 0.06, 0.94, 0.58, 0.24, 0.20, 0.78)
 
     local headerText = drawer:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -666,7 +691,7 @@ RefreshListView = function()
     end
 
     local scrollChild = mainFrame.scrollChild
-    local rawScrollWidth = mainFrame.scrollFrame:GetWidth()
+    local rawScrollWidth = mainFrame.scrollFrame and mainFrame.scrollFrame.GetWidth and mainFrame.scrollFrame:GetWidth()
     local scrollWidth = (rawScrollWidth and rawScrollWidth > 0) and rawScrollWidth or 384
     local scrollChildWidth = math.max(200, scrollWidth - 6)
     scrollChild:SetWidth(scrollChildWidth)
@@ -883,10 +908,12 @@ local function CreateNavButton(parent, tabKey, labelText, yOffset, badgeColor)
 end
 
 local function CreateSettingCheckbox(parent, settingKey, labelText, yOffset, onChange)
-    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    local cb = SafeCreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
     cb:SetSize(24, 24)
     cb:SetPoint("TOPLEFT", parent, "TOPLEFT", 10, yOffset)
-    cb:SetHitRectInsets(0, -340, 0, 0)
+    if cb.SetHitRectInsets then
+        cb:SetHitRectInsets(0, -340, 0, 0)
+    end
 
     local label = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     label:SetPoint("LEFT", cb, "RIGHT", 6, 0)
@@ -924,7 +951,7 @@ local function BuildListView(contentArea)
     mainFrame.listHeaderLabel = headerLabel
 
     -- Search box container
-    local searchBg = CreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
+    local searchBg = SafeCreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
     searchBg:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -24)
     searchBg:SetPoint("TOPRIGHT", listView, "TOPRIGHT", -88, -24)
     searchBg:SetHeight(24)
@@ -933,7 +960,7 @@ local function BuildListView(contentArea)
     local searchBox = CreateFrame("EditBox", nil, searchBg)
     searchBox:SetPoint("TOPLEFT", searchBg, "TOPLEFT", 8, -3)
     searchBox:SetPoint("BOTTOMRIGHT", searchBg, "BOTTOMRIGHT", -22, 3)
-    searchBox:SetFontObject(ChatFontNormal)
+    ApplyEditBoxFont(searchBox)
     searchBox:SetAutoFocus(false)
     searchBox:SetMaxLetters(64)
     searchBox:SetTextColor(1, 1, 1)
@@ -974,10 +1001,12 @@ local function BuildListView(contentArea)
     mainFrame.searchBox = searchBox
 
     -- + Add button
-    local addBtn = CreateFrame("Button", nil, listView, "UIPanelButtonTemplate")
+    local addBtn = SafeCreateFrame("Button", nil, listView, "UIPanelButtonTemplate")
     addBtn:SetSize(80, 24)
     addBtn:SetPoint("TOPRIGHT", listView, "TOPRIGHT", 0, -24)
-    addBtn:SetText("+ Add")
+    if addBtn.SetText then
+        addBtn:SetText("+ Add")
+    end
     addBtn:SetScript("OnClick", function()
         local listType = (activeTab == "watch") and NS.LIST_WATCH or NS.LIST_KOS
         local prefillName, prefillClass = GetValidTargetPrefill(listType)
@@ -988,18 +1017,20 @@ local function BuildListView(contentArea)
     mainFrame.addBtn = addBtn
 
     -- Inset list container
-    local listContainer = CreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
+    local listContainer = SafeCreateFrame("Frame", nil, listView, BACKDROP_TEMPLATE)
     listContainer:SetPoint("TOPLEFT", listView, "TOPLEFT", 0, -54)
     listContainer:SetPoint("BOTTOMRIGHT", listView, "BOTTOMRIGHT", 0, 0)
     ApplyBackdrop(listContainer, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
-    local scrollFrame = CreateFrame("ScrollFrame", "GuildKoSListScrollFrame", listContainer, "UIPanelScrollFrameTemplate")
+    local scrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSListScrollFrame", listContainer, "UIPanelScrollFrameTemplate")
     scrollFrame:SetPoint("TOPLEFT", listContainer, "TOPLEFT", 6, -6)
     scrollFrame:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -26, 6)
 
     local scrollChild = CreateFrame("Frame", nil, scrollFrame)
     scrollChild:SetSize(376, 1)
-    scrollFrame:SetScrollChild(scrollChild)
+    if scrollFrame.SetScrollChild then
+        scrollFrame:SetScrollChild(scrollChild)
+    end
 
     local emptyText = listContainer:CreateFontString(nil, "OVERLAY", "GameFontDisable")
     emptyText:SetPoint("CENTER", listContainer, "CENTER", -8, 6)
@@ -1019,7 +1050,7 @@ local function BuildSettingsView(contentArea)
     settingsView:SetAllPoints(contentArea)
     settingsView:Hide()
 
-    local panelBg = CreateFrame("Frame", nil, settingsView, BACKDROP_TEMPLATE)
+    local panelBg = SafeCreateFrame("Frame", nil, settingsView, BACKDROP_TEMPLATE)
     panelBg:SetAllPoints(settingsView)
     ApplyBackdrop(panelBg, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
@@ -1077,20 +1108,24 @@ local function BuildSettingsView(contentArea)
     divider2:SetColorTexture(0.65, 0.54, 0.24, 0.45)
 
     -- Action buttons
-    local testAlertBtn = CreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
+    local testAlertBtn = SafeCreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
     testAlertBtn:SetSize(136, 24)
     testAlertBtn:SetPoint("TOPLEFT", panelBg, "TOPLEFT", 14, -282)
-    testAlertBtn:SetText("Test KoS Alert")
+    if testAlertBtn.SetText then
+        testAlertBtn:SetText("Test KoS Alert")
+    end
     testAlertBtn:SetScript("OnClick", function()
         if NS.Detector and NS.Detector.TriggerTestAlert then
             NS.Detector:TriggerTestAlert()
         end
     end)
 
-    local forceSyncBtn = CreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
+    local forceSyncBtn = SafeCreateFrame("Button", nil, panelBg, "UIPanelButtonTemplate")
     forceSyncBtn:SetSize(136, 24)
     forceSyncBtn:SetPoint("LEFT", testAlertBtn, "RIGHT", 10, 0)
-    forceSyncBtn:SetText("Force Guild Sync")
+    if forceSyncBtn.SetText then
+        forceSyncBtn:SetText("Force Guild Sync")
+    end
     forceSyncBtn:SetScript("OnClick", function()
         if NS.Comm and NS.Comm.RequestSync then
             local sent = NS.Comm:RequestSync(true)
@@ -1123,7 +1158,7 @@ local function BuildCommandsView(contentArea)
     commandsView:SetAllPoints(contentArea)
     commandsView:Hide()
 
-    local panelBg = CreateFrame("Frame", nil, commandsView, BACKDROP_TEMPLATE)
+    local panelBg = SafeCreateFrame("Frame", nil, commandsView, BACKDROP_TEMPLATE)
     panelBg:SetAllPoints(commandsView)
     ApplyBackdrop(panelBg, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.48, 0.41, 0.24, 0.85)
 
@@ -1210,7 +1245,10 @@ local function EnsureMainFrame()
         return mainFrame
     end
 
-    mainFrame = CreateFrame("Frame", "GuildKoSMainFrame", UIParent, BACKDROP_TEMPLATE)
+    mainFrame = SafeCreateFrame("Frame", "GuildKoSMainFrame", UIParent, BACKDROP_TEMPLATE)
+    if not mainFrame then
+        return nil
+    end
     mainFrame:SetSize(WINDOW_WIDTH, WINDOW_HEIGHT)
     mainFrame:SetFrameStrata("MEDIUM")
     mainFrame:SetFrameLevel(20)
@@ -1270,14 +1308,17 @@ local function EnsureMainFrame()
     titleText:SetText("GuildKoS — No Guild")
     mainFrame.titleText = titleText
 
-    local closeBtn = CreateFrame("Button", nil, mainFrame, "UIPanelCloseButton")
+    local closeBtn = SafeCreateFrame("Button", nil, mainFrame, "UIPanelCloseButton")
+    if closeBtn.GetWidth and (closeBtn:GetWidth() or 0) <= 0 and closeBtn.SetSize then
+        closeBtn:SetSize(24, 24)
+    end
     closeBtn:SetPoint("TOPRIGHT", mainFrame, "TOPRIGHT", -4, -4)
     closeBtn:SetScript("OnClick", function()
         mainFrame:Hide()
     end)
 
     -- Left-side vertical navigation panel
-    local sidebar = CreateFrame("Frame", nil, mainFrame, BACKDROP_TEMPLATE)
+    local sidebar = SafeCreateFrame("Frame", nil, mainFrame, BACKDROP_TEMPLATE)
     sidebar:SetPoint("TOPLEFT", mainFrame, "TOPLEFT", 12, -46)
     sidebar:SetPoint("BOTTOMLEFT", mainFrame, "BOTTOMLEFT", 12, 12)
     sidebar:SetWidth(SIDEBAR_WIDTH)
@@ -1351,6 +1392,9 @@ end
 
 function UI:Show(tabName)
     EnsureMainFrame()
+    if not mainFrame then
+        return
+    end
     local normalized = NormalizeTabName(tabName)
     if normalized then
         activeTab = normalized
@@ -1368,6 +1412,9 @@ end
 
 function UI:Toggle()
     EnsureMainFrame()
+    if not mainFrame then
+        return
+    end
     if mainFrame:IsShown() then
         self:Hide()
     else

@@ -16,12 +16,31 @@ end
 
 local function GetMinimapRadius()
     if Minimap and Minimap.GetWidth then
-        local w = Minimap:GetWidth()
-        if w and w > 40 then
+        local ok, w = pcall(Minimap.GetWidth, Minimap)
+        if ok and type(w) == "number" and w > 40 then
             return (w / 2) + 5
         end
     end
     return 80
+end
+
+local function UpdateFrameLevel(target)
+    if not target then
+        return
+    end
+    local minimapLevel = 1
+    if Minimap and Minimap.GetFrameLevel then
+        local ok, level = pcall(Minimap.GetFrameLevel, Minimap)
+        if ok and type(level) == "number" then
+            minimapLevel = level
+        end
+    end
+    if target.SetFrameStrata then
+        target:SetFrameStrata("MEDIUM")
+    end
+    if target.SetFrameLevel then
+        target:SetFrameLevel(math.max(8, minimapLevel + 5))
+    end
 end
 
 local function UpdatePosition()
@@ -40,14 +59,20 @@ local function UpdatePosition()
 end
 
 local function OnDragUpdate()
-    if not isDragging or not Minimap then
+    if not isDragging or not Minimap or not Minimap.GetCenter then
         return
     end
-    local mx, my = Minimap:GetCenter()
-    if not mx or not my then
+    local okCenter, mx, my = pcall(Minimap.GetCenter, Minimap)
+    if not okCenter or not mx or not my then
         return
     end
-    local scale = Minimap:GetEffectiveScale() or 1
+    local scale = 1
+    if Minimap.GetEffectiveScale then
+        local okScale, s = pcall(Minimap.GetEffectiveScale, Minimap)
+        if okScale and type(s) == "number" and s > 0 then
+            scale = s
+        end
+    end
     local cx, cy = GetCursorPosition()
     cx = cx / scale
     cy = cy / scale
@@ -103,54 +128,63 @@ local function EnsureButton()
         return button
     end
 
-    button = CreateFrame("Button", "GuildKoSMinimapButton", Minimap)
-    button:SetSize(31, 31)
-    button:SetFrameStrata("MEDIUM")
-    button:SetFrameLevel(8)
-    button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    button:RegisterForDrag("LeftButton")
-    button:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight", "ADD")
+    local btn = CreateFrame("Button", "GuildKoSMinimapButton", Minimap)
+    if not btn then
+        return nil
+    end
+
+    btn:SetSize(31, 31)
+    UpdateFrameLevel(btn)
+    btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    btn:RegisterForDrag("LeftButton")
+    if btn.SetHighlightTexture then
+        pcall(btn.SetHighlightTexture, btn, "Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight", "ADD")
+    end
 
     -- Circular dark backdrop inside tracking ring
-    local bg = button:CreateTexture(nil, "BACKGROUND")
+    local bg = btn:CreateTexture(nil, "BACKGROUND")
     bg:SetSize(22, 22)
-    bg:SetPoint("CENTER", button, "CENTER", 0, 0)
+    bg:SetPoint("CENTER", btn, "CENTER", 0, 0)
     bg:SetTexture("Interface\\Minimap\\UI-Minimap-Background")
     bg:SetVertexColor(0.18, 0.04, 0.04, 0.95)
-    button.bg = bg
+    btn.bg = bg
 
     -- Crisp crossed-swords icon, circularly masked when supported
-    local icon = button:CreateTexture(nil, "ARTWORK")
+    local icon = btn:CreateTexture(nil, "ARTWORK")
     icon:SetSize(20, 20)
-    icon:SetPoint("CENTER", button, "CENTER", 0, 0)
+    icon:SetPoint("CENTER", btn, "CENTER", 0, 0)
     icon:SetTexture("Interface\\Icons\\Ability_DualWield")
     icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    button.icon = icon
+    btn.icon = icon
 
-    if button.CreateMaskTexture then
-        local mask = button:CreateMaskTexture()
-        mask:SetSize(20, 20)
-        mask:SetPoint("CENTER", icon, "CENTER", 0, 0)
-        mask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
-        icon:AddMaskTexture(mask)
-        button.iconMask = mask
+    if btn.CreateMaskTexture and icon.AddMaskTexture then
+        pcall(function()
+            local mask = btn:CreateMaskTexture()
+            if mask then
+                mask:SetSize(20, 20)
+                mask:SetPoint("CENTER", icon, "CENTER", 0, 0)
+                mask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+                icon:AddMaskTexture(mask)
+                btn.iconMask = mask
+            end
+        end)
     end
 
     -- Classic WoW circular minimap border
-    local border = button:CreateTexture(nil, "OVERLAY")
+    local border = btn:CreateTexture(nil, "OVERLAY")
     border:SetSize(53, 53)
-    border:SetPoint("TOPLEFT", button, "TOPLEFT", 0, 0)
+    border:SetPoint("TOPLEFT", btn, "TOPLEFT", 0, 0)
     border:SetTexture("Interface\\Minimap\\MiniMap-TrackingBorder")
-    button.border = border
+    btn.border = border
 
-    button:SetScript("OnMouseDown", function(self)
+    btn:SetScript("OnMouseDown", function(self)
         self.icon:SetPoint("CENTER", self, "CENTER", 1, -1)
     end)
-    button:SetScript("OnMouseUp", function(self)
+    btn:SetScript("OnMouseUp", function(self)
         self.icon:SetPoint("CENTER", self, "CENTER", 0, 0)
     end)
 
-    button:SetScript("OnClick", function(_, mouseButton)
+    btn:SetScript("OnClick", function(_, mouseButton)
         if mouseButton == "RightButton" then
             if NS.UI and NS.UI.Show then
                 NS.UI:Show("settings")
@@ -162,7 +196,7 @@ local function EnsureButton()
         end
     end)
 
-    button:SetScript("OnDragStart", function(self)
+    btn:SetScript("OnDragStart", function(self)
         isDragging = true
         self:LockHighlight()
         if GameTooltip then
@@ -171,32 +205,37 @@ local function EnsureButton()
         self:SetScript("OnUpdate", OnDragUpdate)
     end)
 
-    button:SetScript("OnDragStop", function(self)
+    btn:SetScript("OnDragStop", function(self)
         isDragging = false
         self:UnlockHighlight()
         self:SetScript("OnUpdate", nil)
     end)
 
-    button:SetScript("OnEnter", ShowTooltip)
-    button:SetScript("OnLeave", function()
+    btn:SetScript("OnEnter", ShowTooltip)
+    btn:SetScript("OnLeave", function()
         if GameTooltip then
             GameTooltip:Hide()
         end
     end)
 
+    button = btn
     UpdatePosition()
     return button
 end
 
 function MinimapBtn:UpdateVisibility()
-    local btn = EnsureButton()
-    if not btn then
+    if not Minimap then
+        return
+    end
+    local ok, btn = pcall(EnsureButton)
+    if not ok or not btn then
         return
     end
     local settings = GetSettingsSafe()
     local shouldShow = (not settings) or (settings.showMinimapButton ~= false)
     if shouldShow then
-        UpdatePosition()
+        UpdateFrameLevel(btn)
+        pcall(UpdatePosition)
         btn:Show()
     else
         btn:Hide()
@@ -209,11 +248,14 @@ function MinimapBtn:Init()
     end
     initialized = true
 
-    EnsureButton()
+    pcall(EnsureButton)
     self:UpdateVisibility()
 
     if NS.RegisterCallback then
         NS.RegisterCallback("SETTINGS_UPDATED", function()
+            MinimapBtn:UpdateVisibility()
+        end)
+        NS.RegisterCallback("WORLD_STATE_CHANGED", function()
             MinimapBtn:UpdateVisibility()
         end)
     end
