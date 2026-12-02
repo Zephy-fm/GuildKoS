@@ -12,6 +12,10 @@ local ROW_HEIGHT = 50
 local ROW_SPACING = 3
 local DROPDOWN_ROW_HEIGHT = 22
 local STICKY_BAR_HEIGHT = 56
+local STATS_COL_RESULT_W = 48
+local STATS_COL_SCALE_W = 64
+local STATS_COL_WHEN_W = 58
+local STATS_SUBROW_MIN_H = 18
 
 local BACKDROP_TEMPLATE = BackdropTemplateMixin and "BackdropTemplate" or nil
 
@@ -76,12 +80,18 @@ local FALLBACK_SOUNDS = {
 
 local mainFrame = nil
 local initialized = false
-local activeTab = "kos" -- "kos", "watch", "settings", "commands"
+local activeTab = "kos" -- "kos", "watch", "recent", "stats", "settings", "commands"
 local searchQuery = ""
+local recentSearchQuery = ""
+local statsSearchQuery = ""
 local navButtons = {}
 local rowPool = {}
 local historyPool = {}
 local expandedKeys = {}
+local recentRowPool = {}
+local killStatsRowPool = {}
+local killStatsDrawerPool = {}
+local expandedStatsKeys = {}
 local settingCheckboxes = {}
 local isUpdatingLayout = false
 
@@ -96,6 +106,8 @@ local activeDropdownConfig = nil
 
 -- Forward declarations
 local RefreshListView
+local RefreshRecentView
+local RefreshKillStatsView
 local RefreshSettingsView
 local UpdateFluidLayout
 local CloseActiveDropdown
@@ -509,35 +521,74 @@ local function RegisterConfirmDeleteDialog()
     if type(StaticPopupDialogs) ~= "table" then
         return
     end
-    if StaticPopupDialogs["GUILDKOS_CONFIRM_DELETE"] then
-        return
+    if not StaticPopupDialogs["GUILDKOS_CONFIRM_DELETE"] then
+        StaticPopupDialogs["GUILDKOS_CONFIRM_DELETE"] = {
+            text = "Remove |cffffd100%s|r from GuildKoS?",
+            button1 = "Remove",
+            button2 = "Cancel",
+            OnAccept = function(_, data)
+                if not data or not data.key then
+                    return
+                end
+                if NS.DB and NS.DB.DeleteEntry then
+                    local ok, err = NS.DB:DeleteEntry(data.key, nil, nil, false)
+                    if ok then
+                        expandedKeys[data.key] = nil
+                        if NS.Print then
+                            NS.Print(string.format("Removed %s from GuildKoS.", data.name or data.key))
+                        end
+                    elseif err and NS.Print then
+                        NS.Print(err)
+                    end
+                end
+            end,
+            timeout = 0,
+            whileDead = true,
+            hideOnEscape = true,
+            preferredIndex = 3,
+        }
     end
 
-    StaticPopupDialogs["GUILDKOS_CONFIRM_DELETE"] = {
-        text = "Remove |cffffd100%s|r from GuildKoS?",
-        button1 = "Remove",
-        button2 = "Cancel",
-        OnAccept = function(_, data)
-            if not data or not data.key then
-                return
-            end
-            if NS.DB and NS.DB.DeleteEntry then
-                local ok, err = NS.DB:DeleteEntry(data.key, nil, nil, false)
-                if ok then
-                    expandedKeys[data.key] = nil
-                    if NS.Print then
-                        NS.Print(string.format("Removed %s from GuildKoS.", data.name or data.key))
-                    end
-                elseif err and NS.Print then
-                    NS.Print(err)
+    if not StaticPopupDialogs["GUILDKOS_CONFIRM_CLEAR_RECENT"] then
+        StaticPopupDialogs["GUILDKOS_CONFIRM_CLEAR_RECENT"] = {
+            text = "Clear all Recently Seen open-world enemy records?",
+            button1 = "Clear",
+            button2 = "Cancel",
+            OnAccept = function()
+                if NS.DB and NS.DB.ClearRecentlySeen then
+                    NS.DB:ClearRecentlySeen()
                 end
-            end
-        end,
-        timeout = 0,
-        whileDead = true,
-        hideOnEscape = true,
-        preferredIndex = 3,
-    }
+                if NS.Print then
+                    NS.Print("Cleared Recently Seen list.")
+                end
+            end,
+            timeout = 0,
+            whileDead = true,
+            hideOnEscape = true,
+            preferredIndex = 3,
+        }
+    end
+
+    if not StaticPopupDialogs["GUILDKOS_CONFIRM_CLEAR_STATS"] then
+        StaticPopupDialogs["GUILDKOS_CONFIRM_CLEAR_STATS"] = {
+            text = "Clear all personal Kill Stats records?\nThis cannot be undone.",
+            button1 = "Clear",
+            button2 = "Cancel",
+            OnAccept = function()
+                expandedStatsKeys = {}
+                if NS.DB and NS.DB.ClearKillStats then
+                    NS.DB:ClearKillStats()
+                end
+                if NS.Print then
+                    NS.Print("Cleared personal Kill Stats.")
+                end
+            end,
+            timeout = 0,
+            whileDead = true,
+            hideOnEscape = true,
+            preferredIndex = 3,
+        }
+    end
 end
 
 local function NormalizeTabName(tabName)
@@ -549,6 +600,10 @@ local function NormalizeTabName(tabName)
         return "kos"
     elseif lower == "watch" or lower == "watchlist" then
         return "watch"
+    elseif lower == "recent" or lower == "recentlyseen" or lower == "recently_seen" or lower == "seen" then
+        return "recent"
+    elseif lower == "stats" or lower == "killstats" or lower == "kill_stats" or lower == "kills" then
+        return "stats"
     elseif lower == "settings" or lower == "options" then
         return "settings"
     elseif lower == "commands" or lower == "help" then
@@ -1353,11 +1408,31 @@ local function UpdateHeaderAndNav()
         kosCount, watchCount = NS.DB:GetCounts()
     end
 
+    local recentCount = 0
+    if NS.DB and NS.DB.GetRecentlySeenCount then
+        recentCount = tonumber(NS.DB:GetRecentlySeenCount()) or 0
+    end
+
+    local statsPlayerCount = 0
+    if NS.DB and NS.DB.GetKillStatsTotals then
+        local _, _, pCount = NS.DB:GetKillStatsTotals()
+        statsPlayerCount = tonumber(pCount) or 0
+    elseif NS.DB and NS.DB.GetAllKillStatsEntries then
+        local allStats = NS.DB:GetAllKillStatsEntries()
+        statsPlayerCount = type(allStats) == "table" and #allStats or 0
+    end
+
     if navButtons.kos and navButtons.kos.badge then
         navButtons.kos.badge:SetText(tostring(kosCount or 0))
     end
     if navButtons.watch and navButtons.watch.badge then
         navButtons.watch.badge:SetText(tostring(watchCount or 0))
+    end
+    if navButtons.recent and navButtons.recent.badge then
+        navButtons.recent.badge:SetText(tostring(recentCount))
+    end
+    if navButtons.stats and navButtons.stats.badge then
+        navButtons.stats.badge:SetText(tostring(statsPlayerCount))
     end
 
     for key, btn in pairs(navButtons) do
@@ -1560,6 +1635,1251 @@ RefreshListView = function()
         mainFrame.emptyText:Show()
     else
         mainFrame.emptyText:Hide()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Shared Helpers for Recently Seen & Kill Stats Views
+--------------------------------------------------------------------------------
+
+local function FormatScaleLabelSafe(allyCount, enemyCount)
+    if type(NS.FormatScaleLabel) == "function" then
+        local label, colorCode = NS.FormatScaleLabel(allyCount, enemyCount)
+        if type(label) == "string" and label ~= "" then
+            return label, colorCode or "|cff4ade80"
+        end
+    end
+    local a = math.max(1, math.floor(tonumber(allyCount) or 1))
+    local e = math.max(1, math.floor(tonumber(enemyCount) or 1))
+    local left = (a > 5) and "RAID" or tostring(a)
+    local right = (e > 5) and "RAID" or tostring(e)
+    local label = left .. "v" .. right
+    local colorCode
+    if a > 5 or e > 5 then
+        colorCode = "|cffff9933"
+    elseif a > 1 or e > 1 then
+        colorCode = "|cff60a5fa"
+    else
+        colorCode = "|cff4ade80"
+    end
+    return label, colorCode
+end
+
+local function GetKillStatsEntrySafe(nameOrKey)
+    if not nameOrKey or not (NS.DB and NS.DB.GetKillStatsEntry) then
+        return nil
+    end
+    return NS.DB:GetKillStatsEntry(nameOrKey)
+end
+
+local function GetListEntrySafe(nameOrKey)
+    if not nameOrKey or not (NS.DB and NS.DB.GetEntry) then
+        return nil
+    end
+    return NS.DB:GetEntry(nameOrKey)
+end
+
+local function FormatWLInline(wins, losses)
+    local w = tonumber(wins) or 0
+    local l = tonumber(losses) or 0
+    return string.format("|cff4ade80W:%d|r |cff8a8d96/|r |cffff5555L:%d|r", w, l)
+end
+
+local function FormatPlayerDisplayName(name, classFile, fallbackColor)
+    if classFile and classFile ~= "" and NS.ColorByClass then
+        return NS.ColorByClass(name or "Unknown", classFile)
+    end
+    return (fallbackColor or "|cffffffff") .. (name or "Unknown") .. "|r"
+end
+
+local function ApplyFactionIconOrFallback(iconTex, row, rawFaction, iconX)
+    local faction = NormalizeFactionSafe(rawFaction)
+    local tex, left, right, top, bottom = GetFactionIconSafe(faction)
+    iconTex:ClearAllPoints()
+    if tex then
+        iconTex:SetSize(14, 14)
+        iconTex:SetPoint("TOPLEFT", row, "TOPLEFT", iconX, -7)
+        iconTex:SetTexture(tex)
+        if iconTex.SetTexCoord then
+            iconTex:SetTexCoord(left or 0.08, right or 0.92, top or 0.08, bottom or 0.92)
+        end
+        if iconTex.SetVertexColor then
+            iconTex:SetVertexColor(1, 1, 1, 1)
+        end
+    else
+        iconTex:SetSize(8, 8)
+        iconTex:SetPoint("TOPLEFT", row, "TOPLEFT", iconX + 3, -10)
+        iconTex:SetColorTexture(0.88, 0.68, 0.10, 1.0)
+        if iconTex.SetTexCoord then
+            iconTex:SetTexCoord(0, 1, 0, 1)
+        end
+        if iconTex.SetVertexColor then
+            iconTex:SetVertexColor(1, 1, 1, 1)
+        end
+    end
+end
+
+local function AttachPromotionControls(row)
+    local rowLevel = (row.GetFrameLevel and row:GetFrameLevel()) or 20
+
+    local watchBtn = SafeCreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    watchBtn:SetSize(58, 22)
+    watchBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    if watchBtn.SetFrameLevel then
+        watchBtn:SetFrameLevel(rowLevel + 3)
+    end
+    if watchBtn.SetText then
+        watchBtn:SetText("+ Watch")
+    end
+    watchBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
+        local entry = row.entry
+        if entry and NS.Popup and NS.Popup.OpenAdd then
+            NS.Popup:OpenAdd(NS.LIST_WATCH, entry.name, entry.targetClass, entry.targetFaction)
+        end
+    end)
+    row.watchBtn = watchBtn
+
+    local kosBtn = SafeCreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    kosBtn:SetSize(50, 22)
+    kosBtn:SetPoint("RIGHT", watchBtn, "LEFT", -4, 0)
+    if kosBtn.SetFrameLevel then
+        kosBtn:SetFrameLevel(rowLevel + 3)
+    end
+    if kosBtn.SetText then
+        kosBtn:SetText("+ KoS")
+    end
+    kosBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
+        local entry = row.entry
+        if entry and NS.Popup and NS.Popup.OpenAdd then
+            NS.Popup:OpenAdd(NS.LIST_KOS, entry.name, entry.targetClass, entry.targetFaction)
+        end
+    end)
+    row.kosBtn = kosBtn
+
+    local statusBadge = SafeCreateFrame("Frame", nil, row, BACKDROP_TEMPLATE)
+    statusBadge:SetSize(56, 20)
+    statusBadge:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+    if statusBadge.SetFrameLevel then
+        statusBadge:SetFrameLevel(rowLevel + 2)
+    end
+    local statusText = statusBadge:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    statusText:SetAllPoints(statusBadge)
+    statusText:SetJustifyH("CENTER")
+    statusText:SetWordWrap(false)
+    statusBadge.text = statusText
+    statusBadge:Hide()
+    row.statusBadge = statusBadge
+end
+
+local function UpdatePromotionControls(row, entry)
+    local existing = entry and GetListEntrySafe(entry.key or entry.name) or nil
+    if existing and existing.listType == NS.LIST_KOS then
+        row.kosBtn:Hide()
+        row.watchBtn:Hide()
+        row.statusBadge:ClearAllPoints()
+        row.statusBadge:SetSize(56, 20)
+        row.statusBadge:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+        ApplyBackdrop(row.statusBadge, ROW_BACKDROP, 0.26, 0.06, 0.06, 0.90, 0.80, 0.24, 0.24, 0.85)
+        row.statusBadge.text:SetText("|cffff5555On KoS|r")
+        row.statusBadge:Show()
+        return -70
+    elseif existing and existing.listType == NS.LIST_WATCH then
+        row.watchBtn:Hide()
+        row.kosBtn:ClearAllPoints()
+        row.kosBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+        row.kosBtn:Show()
+        row.statusBadge:ClearAllPoints()
+        row.statusBadge:SetSize(58, 20)
+        row.statusBadge:SetPoint("RIGHT", row.kosBtn, "LEFT", -4, 0)
+        ApplyBackdrop(row.statusBadge, ROW_BACKDROP, 0.24, 0.18, 0.04, 0.90, 0.82, 0.64, 0.14, 0.85)
+        row.statusBadge.text:SetText("|cffe6b800Watched|r")
+        row.statusBadge:Show()
+        return -126
+    else
+        row.statusBadge:Hide()
+        row.watchBtn:ClearAllPoints()
+        row.watchBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0)
+        row.watchBtn:Show()
+        row.kosBtn:ClearAllPoints()
+        row.kosBtn:SetPoint("RIGHT", row.watchBtn, "LEFT", -4, 0)
+        row.kosBtn:Show()
+        return -124
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Recently Seen View Helpers, Pooled Rows & Refresh
+--------------------------------------------------------------------------------
+
+local function GetEffectiveRecentSortMode()
+    local settings = GetSettingsSafe()
+    local mode = settings and settings.recentSortMode or "recent"
+    if mode ~= "recent" and mode ~= "name" and mode ~= "wins" and mode ~= "losses" then
+        mode = "recent"
+    end
+    return mode
+end
+
+local function FormatRecentSortLabel(mode)
+    if mode == "name" then
+        return "Sort: Name A-Z"
+    elseif mode == "wins" then
+        return "Sort: Most Kills"
+    elseif mode == "losses" then
+        return "Sort: Most Deaths"
+    end
+    return "Sort: Last Seen"
+end
+
+local function UpdateRecentSortDropdownLabel()
+    if not mainFrame or not mainFrame.recentSortDropdown then
+        return
+    end
+    mainFrame.recentSortDropdown:SetValueText(FormatRecentSortLabel(GetEffectiveRecentSortMode()))
+end
+
+local function SortRecentEntries(entries, sortMode)
+    if sortMode == "name" then
+        table.sort(entries, function(a, b)
+            local na = string.lower(a.name or "")
+            local nb = string.lower(b.name or "")
+            if na ~= nb then
+                return na < nb
+            end
+            return (tonumber(a.lastSeen) or 0) > (tonumber(b.lastSeen) or 0)
+        end)
+    elseif sortMode == "wins" then
+        table.sort(entries, function(a, b)
+            local sa = GetKillStatsEntrySafe(a.key or a.name)
+            local sb = GetKillStatsEntrySafe(b.key or b.name)
+            local wa = sa and tonumber(sa.wins) or 0
+            local wb = sb and tonumber(sb.wins) or 0
+            if wa ~= wb then
+                return wa > wb
+            end
+            local ta = tonumber(a.lastSeen) or 0
+            local tb = tonumber(b.lastSeen) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    elseif sortMode == "losses" then
+        table.sort(entries, function(a, b)
+            local sa = GetKillStatsEntrySafe(a.key or a.name)
+            local sb = GetKillStatsEntrySafe(b.key or b.name)
+            local la = sa and tonumber(sa.losses) or 0
+            local lb = sb and tonumber(sb.losses) or 0
+            if la ~= lb then
+                return la > lb
+            end
+            local ta = tonumber(a.lastSeen) or 0
+            local tb = tonumber(b.lastSeen) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    else
+        table.sort(entries, function(a, b)
+            local ta = tonumber(a.lastSeen) or 0
+            local tb = tonumber(b.lastSeen) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    end
+end
+
+local function MatchesRecentSearch(entry, queryLower)
+    if not queryLower or queryLower == "" then
+        return true
+    end
+    if string.find(string.lower(entry.name or ""), queryLower, 1, true) then
+        return true
+    end
+    if string.find(string.lower(entry.guildName or ""), queryLower, 1, true) then
+        return true
+    end
+    if string.find(string.lower(entry.zone or ""), queryLower, 1, true) then
+        return true
+    end
+    return false
+end
+
+local function ShowRecentRowTooltip(row)
+    local entry = row.entry
+    if not entry or not GameTooltip then
+        return
+    end
+    GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+    GameTooltip:ClearLines()
+
+    GameTooltip:AddDoubleLine(
+        FormatPlayerDisplayName(entry.name, entry.targetClass, "|cff93c5fd"),
+        "|cff93c5fdRecently Seen|r"
+    )
+
+    local faction = NormalizeFactionSafe(entry.targetFaction)
+    if faction then
+        local factionColored = FormatFactionColoredSafe(faction) or faction
+        GameTooltip:AddLine("Faction: " .. factionColored, 0.78, 0.78, 0.78)
+    end
+
+    local lvl = tonumber(entry.level)
+    if lvl and lvl > 0 then
+        GameTooltip:AddLine("Level: " .. tostring(math.floor(lvl)), 0.86, 0.86, 0.84)
+    end
+
+    if type(entry.guildName) == "string" and entry.guildName ~= "" then
+        GameTooltip:AddLine("Guild: <" .. entry.guildName .. ">", 0.78, 0.84, 0.90)
+    end
+
+    if type(entry.zone) == "string" and entry.zone ~= "" then
+        GameTooltip:AddLine("Zone: " .. entry.zone, 0.82, 0.82, 0.82)
+    end
+
+    local seenStr = nil
+    if entry.lastSeen and NS.FormatKillTimestamp then
+        seenStr = NS.FormatKillTimestamp(entry.lastSeen)
+    elseif entry.lastSeen and NS.FormatRelativeTime then
+        seenStr = NS.FormatRelativeTime(entry.lastSeen)
+    end
+    if seenStr and seenStr ~= "" then
+        GameTooltip:AddLine("Last Seen: " .. seenStr, 0.72, 0.75, 0.80)
+    end
+
+    local stats = GetKillStatsEntrySafe(entry.key or entry.name)
+    local wins = stats and tonumber(stats.wins) or 0
+    local losses = stats and tonumber(stats.losses) or 0
+    GameTooltip:AddLine("Personal Record: " .. FormatWLInline(wins, losses), 0.78, 0.78, 0.78)
+
+    local existing = GetListEntrySafe(entry.key or entry.name)
+    if existing and existing.listType == NS.LIST_KOS then
+        GameTooltip:AddLine("Status: On Guild Kill on Sight", 1.0, 0.38, 0.38)
+    elseif existing and existing.listType == NS.LIST_WATCH then
+        GameTooltip:AddLine("Status: On Guild Watch List", 0.95, 0.78, 0.18)
+    end
+
+    GameTooltip:Show()
+end
+
+local function AcquireRecentRow(parent, index)
+    local row = recentRowPool[index]
+    if row then
+        return row
+    end
+
+    row = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    row:SetHeight(ROW_HEIGHT)
+    row:EnableMouse(true)
+
+    local hoverBg = row:CreateTexture(nil, "BACKGROUND", nil, 1)
+    hoverBg:SetAllPoints(row)
+    hoverBg:SetColorTexture(0.58, 0.77, 0.99, 0.08)
+    hoverBg:Hide()
+    row.hoverBg = hoverBg
+
+    local factionIcon = row:CreateTexture(nil, "ARTWORK")
+    factionIcon:SetSize(14, 14)
+    factionIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -7)
+    row.factionIcon = factionIcon
+
+    AttachPromotionControls(row)
+
+    local timeText = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    timeText:SetPoint("TOPRIGHT", row, "TOPRIGHT", -124, -9)
+    timeText:SetJustifyH("RIGHT")
+    timeText:SetWordWrap(false)
+    timeText:SetTextColor(0.56, 0.59, 0.65)
+    row.timeText = timeText
+
+    local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 30, -7)
+    nameText:SetPoint("RIGHT", timeText, "LEFT", -6, 0)
+    nameText:SetJustifyH("LEFT")
+    nameText:SetWordWrap(false)
+    row.nameText = nameText
+
+    local metaText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    metaText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 30, 8)
+    metaText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -124, 8)
+    metaText:SetJustifyH("LEFT")
+    metaText:SetWordWrap(false)
+    metaText:SetTextColor(0.76, 0.78, 0.82)
+    row.metaText = metaText
+
+    row:SetScript("OnEnter", function(self)
+        self.hoverBg:Show()
+        ShowRecentRowTooltip(self)
+    end)
+    row:SetScript("OnLeave", function(self)
+        self.hoverBg:Hide()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+
+    recentRowPool[index] = row
+    return row
+end
+
+RefreshRecentView = function()
+    if not mainFrame or not mainFrame.recentView then
+        return
+    end
+
+    local sortMode = GetEffectiveRecentSortMode()
+    UpdateRecentSortDropdownLabel()
+
+    local entries = {}
+    if NS.DB and NS.DB.GetRecentlySeenEntries then
+        local all = NS.DB:GetRecentlySeenEntries() or {}
+        local queryLower = string.lower((recentSearchQuery or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+        for i = 1, #all do
+            if MatchesRecentSearch(all[i], queryLower) then
+                entries[#entries + 1] = all[i]
+            end
+        end
+    end
+
+    SortRecentEntries(entries, sortMode)
+
+    local scrollChild = mainFrame.recentScrollChild
+    local scrollChildWidth = GetContentScrollWidth(mainFrame.recentScrollFrame)
+    scrollChild:SetWidth(scrollChildWidth)
+
+    if mainFrame.recentEmptyText then
+        mainFrame.recentEmptyText:SetWidth(math.max(220, scrollChildWidth - 20))
+    end
+
+    local count = #entries
+    local yOffset = 0
+
+    for i = 1, count do
+        local entry = entries[i]
+        local row = AcquireRecentRow(scrollChild, i)
+        row.entry = entry
+
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -yOffset)
+        row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -yOffset)
+
+        local isEven = (i % 2 == 0)
+        if isEven then
+            ApplyBackdrop(row, ROW_BACKDROP, 0.11, 0.12, 0.16, 0.88, 0.28, 0.34, 0.44, 0.55)
+        else
+            ApplyBackdrop(row, ROW_BACKDROP, 0.08, 0.09, 0.13, 0.88, 0.28, 0.34, 0.44, 0.55)
+        end
+
+        ApplyFactionIconOrFallback(row.factionIcon, row, entry.targetFaction, 10)
+        local rightPad = UpdatePromotionControls(row, entry)
+
+        row.timeText:ClearAllPoints()
+        row.timeText:SetPoint("TOPRIGHT", row, "TOPRIGHT", rightPad, -9)
+        row.nameText:ClearAllPoints()
+        row.nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 30, -7)
+        row.nameText:SetPoint("RIGHT", row.timeText, "LEFT", -6, 0)
+        row.metaText:ClearAllPoints()
+        row.metaText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 30, 8)
+        row.metaText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", rightPad, 8)
+
+        local displayName = FormatPlayerDisplayName(entry.name, entry.targetClass, "|cff93c5fd")
+        local stats = GetKillStatsEntrySafe(entry.key or entry.name)
+        local wins = stats and tonumber(stats.wins) or 0
+        local losses = stats and tonumber(stats.losses) or 0
+        if wins > 0 or losses > 0 then
+            row.nameText:SetText(displayName .. "  " .. FormatWLInline(wins, losses))
+        else
+            row.nameText:SetText(displayName)
+        end
+
+        local relTime = (entry.lastSeen and NS.FormatRelativeTime) and NS.FormatRelativeTime(entry.lastSeen) or ""
+        row.timeText:SetText(relTime)
+
+        local parts = {}
+        local lvl = tonumber(entry.level)
+        if lvl and lvl > 0 then
+            parts[#parts + 1] = "Lv " .. tostring(math.floor(lvl))
+        end
+        if type(entry.guildName) == "string" and entry.guildName ~= "" then
+            parts[#parts + 1] = "<" .. entry.guildName .. ">"
+        end
+        if type(entry.zone) == "string" and entry.zone ~= "" then
+            parts[#parts + 1] = entry.zone
+        end
+        if #parts > 0 then
+            row.metaText:SetText(table.concat(parts, " |cff8a8d96·|r "))
+        else
+            row.metaText:SetText("|cff7d828cOpen world|r")
+        end
+
+        row:Show()
+        yOffset = yOffset + ROW_HEIGHT + ROW_SPACING
+    end
+
+    for i = count + 1, #recentRowPool do
+        recentRowPool[i].entry = nil
+        recentRowPool[i]:Hide()
+    end
+
+    scrollChild:SetHeight((yOffset > 0) and yOffset or 1)
+    if mainFrame.recentScrollFrame.UpdateScrollChildRect then
+        mainFrame.recentScrollFrame:UpdateScrollChildRect()
+    end
+
+    if count == 0 then
+        if recentSearchQuery and recentSearchQuery:gsub("%s+", "") ~= "" then
+            mainFrame.recentEmptyText:SetText("No matching recently seen enemies found.")
+        else
+            mainFrame.recentEmptyText:SetText("No enemy players seen in the open world yet.\nTarget, mouseover, or spot enemy nameplates in the open world.")
+        end
+        mainFrame.recentEmptyText:Show()
+    else
+        mainFrame.recentEmptyText:Hide()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Kill Stats View Helpers, Columnar Drawer, Pooled Rows & Refresh
+--------------------------------------------------------------------------------
+
+local function GetEffectiveKillStatsSortMode()
+    local settings = GetSettingsSafe()
+    local mode = settings and settings.killStatsSortMode or "recent"
+    if mode ~= "recent" and mode ~= "wins" and mode ~= "losses" and mode ~= "name" then
+        mode = "recent"
+    end
+    return mode
+end
+
+local function FormatKillStatsSortLabel(mode)
+    if mode == "wins" then
+        return "Sort: Most Kills"
+    elseif mode == "losses" then
+        return "Sort: Most Deaths"
+    elseif mode == "name" then
+        return "Sort: Name A-Z"
+    end
+    return "Sort: Last Encounter"
+end
+
+local function UpdateKillStatsSortDropdownLabel()
+    if not mainFrame or not mainFrame.statsSortDropdown then
+        return
+    end
+    mainFrame.statsSortDropdown:SetValueText(FormatKillStatsSortLabel(GetEffectiveKillStatsSortMode()))
+end
+
+local function SortKillStatsEntries(entries, sortMode)
+    if sortMode == "wins" then
+        table.sort(entries, function(a, b)
+            local wa = tonumber(a.wins) or 0
+            local wb = tonumber(b.wins) or 0
+            if wa ~= wb then
+                return wa > wb
+            end
+            local la = tonumber(a.losses) or 0
+            local lb = tonumber(b.losses) or 0
+            if la ~= lb then
+                return la < lb
+            end
+            local ta = tonumber(a.lastEventAt) or 0
+            local tb = tonumber(b.lastEventAt) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    elseif sortMode == "losses" then
+        table.sort(entries, function(a, b)
+            local la = tonumber(a.losses) or 0
+            local lb = tonumber(b.losses) or 0
+            if la ~= lb then
+                return la > lb
+            end
+            local wa = tonumber(a.wins) or 0
+            local wb = tonumber(b.wins) or 0
+            if wa ~= wb then
+                return wa < wb
+            end
+            local ta = tonumber(a.lastEventAt) or 0
+            local tb = tonumber(b.lastEventAt) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    elseif sortMode == "name" then
+        table.sort(entries, function(a, b)
+            local na = string.lower(a.name or "")
+            local nb = string.lower(b.name or "")
+            if na ~= nb then
+                return na < nb
+            end
+            return (tonumber(a.lastEventAt) or 0) > (tonumber(b.lastEventAt) or 0)
+        end)
+    else
+        table.sort(entries, function(a, b)
+            local ta = tonumber(a.lastEventAt) or 0
+            local tb = tonumber(b.lastEventAt) or 0
+            if ta ~= tb then
+                return ta > tb
+            end
+            return string.lower(a.name or "") < string.lower(b.name or "")
+        end)
+    end
+end
+
+local function MatchesKillStatsSearch(entry, queryLower)
+    if not queryLower or queryLower == "" then
+        return true
+    end
+    if string.find(string.lower(entry.name or ""), queryLower, 1, true) then
+        return true
+    end
+    if string.find(string.lower(entry.guildName or ""), queryLower, 1, true) then
+        return true
+    end
+    if type(entry.events) == "table" then
+        for i = 1, #entry.events do
+            local ev = entry.events[i]
+            if type(ev) == "table" and type(ev.zone) == "string" and ev.zone ~= "" then
+                if string.find(string.lower(ev.zone), queryLower, 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function FormatNamedParticipants(list, totalOtherCount, maxNames)
+    local limit = maxNames or 4
+    local colored = {}
+    if type(list) == "table" then
+        for i = 1, #list do
+            if #colored >= limit then
+                break
+            end
+            local p = list[i]
+            if type(p) == "table" and type(p.name) == "string" and p.name ~= "" then
+                if NS.ColorByClass then
+                    colored[#colored + 1] = NS.ColorByClass(p.name, p.classFile)
+                else
+                    colored[#colored + 1] = p.name
+                end
+            elseif type(p) == "string" and p ~= "" then
+                colored[#colored + 1] = p
+            end
+        end
+    end
+
+    local shownCount = #colored
+    local listLen = (type(list) == "table") and #list or 0
+    local total = math.max(listLen, tonumber(totalOtherCount) or 0)
+    local extra = math.max(0, total - shownCount)
+
+    if shownCount == 0 then
+        if extra > 0 then
+            return string.format("%d %s", extra, (extra == 1) and "other" or "others")
+        end
+        return nil
+    end
+
+    if extra > 0 then
+        return table.concat(colored, ", ") .. string.format(" & %d %s", extra, (extra == 1) and "other" or "others")
+    elseif shownCount == 1 then
+        return colored[1]
+    elseif shownCount == 2 then
+        return colored[1] .. " & " .. colored[2]
+    else
+        return table.concat(colored, ", ", 1, shownCount - 1) .. " & " .. colored[shownCount]
+    end
+end
+
+local function FormatEncounterDetails(ev, ownerEntry)
+    local zone = (ev and type(ev.zone) == "string" and ev.zone ~= "") and ev.zone or nil
+    local evType = ev and ev.type or "KILL"
+
+    local withNames = nil
+    if evType == "DEATH" then
+        local ownerKey = ownerEntry and (ownerEntry.key or (NS.NameKey and NS.NameKey(ownerEntry.name)) or string.lower(ownerEntry.name or "")) or nil
+        local others = {}
+        if ev and type(ev.attackers) == "table" then
+            for i = 1, #ev.attackers do
+                local att = ev.attackers[i]
+                if type(att) == "table" and type(att.name) == "string" and att.name ~= "" then
+                    local attKey = (NS.NameKey and NS.NameKey(att.name)) or string.lower(att.name)
+                    if not ownerKey or attKey ~= ownerKey then
+                        others[#others + 1] = att
+                    end
+                elseif type(att) == "string" and att ~= "" then
+                    local attKey = (NS.NameKey and NS.NameKey(att)) or string.lower(att)
+                    if not ownerKey or attKey ~= ownerKey then
+                        others[#others + 1] = att
+                    end
+                end
+            end
+        end
+        local otherCount = math.max(#others, (tonumber(ev and ev.enemyCount) or 1) - 1)
+        withNames = FormatNamedParticipants(others, otherCount, 4)
+    else
+        local allies = (ev and type(ev.allies) == "table") and ev.allies or nil
+        local otherAllyCount = math.max(allies and #allies or 0, (tonumber(ev and ev.allyCount) or 1) - 1)
+        withNames = FormatNamedParticipants(allies, otherAllyCount, 4)
+    end
+
+    if withNames and withNames ~= "" then
+        if zone then
+            return "with " .. withNames .. " |cff8a8d96·|r " .. zone
+        end
+        return "with " .. withNames
+    end
+    return zone or "Unknown zone"
+end
+
+local function ShowKillStatsRowTooltip(row)
+    local entry = row.entry
+    if not entry or not GameTooltip then
+        return
+    end
+    GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+    GameTooltip:ClearLines()
+
+    GameTooltip:AddDoubleLine(
+        FormatPlayerDisplayName(entry.name, entry.targetClass, "|cff6ee7b7"),
+        "|cff6ee7b7Kill Stats|r"
+    )
+
+    GameTooltip:AddLine("Record: " .. FormatWLInline(entry.wins, entry.losses), 0.90, 0.90, 0.90)
+
+    local faction = NormalizeFactionSafe(entry.targetFaction)
+    if faction then
+        local factionColored = FormatFactionColoredSafe(faction) or faction
+        GameTooltip:AddLine("Faction: " .. factionColored, 0.78, 0.78, 0.78)
+    end
+
+    if type(entry.guildName) == "string" and entry.guildName ~= "" then
+        GameTooltip:AddLine("Guild: <" .. entry.guildName .. ">", 0.78, 0.84, 0.90)
+    end
+
+    local latestEv = (type(entry.events) == "table") and entry.events[1] or nil
+    if latestEv and type(latestEv.zone) == "string" and latestEv.zone ~= "" then
+        GameTooltip:AddLine("Last Encounter Zone: " .. latestEv.zone, 0.82, 0.82, 0.82)
+    end
+
+    if entry.lastEventAt then
+        local tsStr = (NS.FormatKillTimestamp and NS.FormatKillTimestamp(entry.lastEventAt))
+            or (NS.FormatRelativeTime and NS.FormatRelativeTime(entry.lastEventAt))
+            or ""
+        if tsStr ~= "" then
+            GameTooltip:AddLine("Last Encounter: " .. tsStr, 0.72, 0.75, 0.80)
+        end
+    end
+
+    local existing = GetListEntrySafe(entry.key or entry.name)
+    if existing and existing.listType == NS.LIST_KOS then
+        GameTooltip:AddLine("Status: On Guild Kill on Sight", 1.0, 0.38, 0.38)
+    elseif existing and existing.listType == NS.LIST_WATCH then
+        GameTooltip:AddLine("Status: On Guild Watch List", 0.95, 0.78, 0.18)
+    end
+
+    GameTooltip:AddLine("Click row to view encounter history.", 0.65, 0.72, 0.82)
+    GameTooltip:Show()
+end
+
+local function ShowEncounterSubRowTooltip(subRow)
+    local ev = subRow.event
+    local ownerEntry = subRow.ownerEntry
+    if not ev or not GameTooltip then
+        return
+    end
+    GameTooltip:SetOwner(subRow, "ANCHOR_RIGHT")
+    GameTooltip:ClearLines()
+
+    local isDeath = (ev.type == "DEATH")
+    local resultLabel = isDeath and "|cffff5555DEATH|r" or "|cff4ade80KILL|r"
+    local scaleLabel, scaleColor = FormatScaleLabelSafe(ev.allyCount, ev.enemyCount)
+    GameTooltip:AddDoubleLine(resultLabel, scaleColor .. scaleLabel .. "|r")
+
+    local exactTs = (ev.timestamp and NS.FormatKillTimestamp and NS.FormatKillTimestamp(ev.timestamp))
+        or (ev.timestamp and NS.FormatRelativeTime and NS.FormatRelativeTime(ev.timestamp))
+        or "unknown"
+    GameTooltip:AddLine("When: " .. exactTs, 0.85, 0.86, 0.90)
+
+    local zone = (type(ev.zone) == "string" and ev.zone ~= "") and ev.zone or "Unknown zone"
+    GameTooltip:AddLine("Zone: " .. zone, 0.82, 0.82, 0.82)
+
+    if isDeath then
+        local attStr = FormatNamedParticipants(ev.attackers, tonumber(ev.enemyCount) or 1, 5)
+        if attStr and attStr ~= "" then
+            GameTooltip:AddLine("Attackers: " .. attStr, 0.92, 0.84, 0.84, true)
+        end
+    else
+        local otherAllies = math.max((type(ev.allies) == "table" and #ev.allies or 0), (tonumber(ev.allyCount) or 1) - 1)
+        local allyStr = FormatNamedParticipants(ev.allies, otherAllies, 4)
+        if allyStr and allyStr ~= "" then
+            GameTooltip:AddLine("With Allies: " .. allyStr, 0.84, 0.92, 0.86, true)
+        elseif ownerEntry and ownerEntry.name then
+            GameTooltip:AddLine("Solo kill on " .. FormatPlayerDisplayName(ownerEntry.name, ownerEntry.targetClass, "|cffffffff"), 0.84, 0.92, 0.86, true)
+        end
+    end
+
+    GameTooltip:Show()
+end
+
+local function AcquireKillStatsRow(parent, index)
+    local row = killStatsRowPool[index]
+    if row then
+        return row
+    end
+
+    row = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    row:SetHeight(ROW_HEIGHT)
+    row:EnableMouse(true)
+
+    local hoverBg = row:CreateTexture(nil, "BACKGROUND", nil, 1)
+    hoverBg:SetAllPoints(row)
+    hoverBg:SetColorTexture(0.43, 0.91, 0.72, 0.08)
+    hoverBg:Hide()
+    row.hoverBg = hoverBg
+
+    local expandText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    expandText:SetPoint("TOPLEFT", row, "TOPLEFT", 7, -7)
+    expandText:SetWidth(20)
+    expandText:SetJustifyH("LEFT")
+    expandText:SetWordWrap(false)
+    expandText:SetTextColor(0.86, 0.72, 0.26)
+    expandText:SetText("[+]")
+    row.expandText = expandText
+
+    local factionIcon = row:CreateTexture(nil, "ARTWORK")
+    factionIcon:SetSize(14, 14)
+    factionIcon:SetPoint("TOPLEFT", row, "TOPLEFT", 29, -7)
+    row.factionIcon = factionIcon
+
+    AttachPromotionControls(row)
+
+    local timeText = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    timeText:SetPoint("TOPRIGHT", row, "TOPRIGHT", -124, -9)
+    timeText:SetJustifyH("RIGHT")
+    timeText:SetWordWrap(false)
+    timeText:SetTextColor(0.56, 0.59, 0.65)
+    row.timeText = timeText
+
+    local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 49, -7)
+    nameText:SetPoint("RIGHT", timeText, "LEFT", -6, 0)
+    nameText:SetJustifyH("LEFT")
+    nameText:SetWordWrap(false)
+    row.nameText = nameText
+
+    local metaText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    metaText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 29, 8)
+    metaText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", -124, 8)
+    metaText:SetJustifyH("LEFT")
+    metaText:SetWordWrap(false)
+    metaText:SetTextColor(0.76, 0.78, 0.82)
+    row.metaText = metaText
+
+    row:SetScript("OnEnter", function(self)
+        self.hoverBg:Show()
+        ShowKillStatsRowTooltip(self)
+    end)
+    row:SetScript("OnLeave", function(self)
+        self.hoverBg:Hide()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+    row:SetScript("OnMouseUp", function(self, button, upInside)
+        if button ~= "LeftButton" or upInside == false then
+            return
+        end
+        CloseActiveDropdown()
+        local entry = self.entry
+        if not entry or not entry.key then
+            return
+        end
+        if expandedStatsKeys[entry.key] then
+            expandedStatsKeys[entry.key] = nil
+        else
+            expandedStatsKeys[entry.key] = true
+        end
+        RefreshKillStatsView()
+        if GameTooltip and GameTooltip.IsOwned and GameTooltip:IsOwned(self) then
+            ShowKillStatsRowTooltip(self)
+        end
+    end)
+
+    killStatsRowPool[index] = row
+    return row
+end
+
+local function AcquireKillStatsDrawer(parent, index)
+    local drawer = killStatsDrawerPool[index]
+    if drawer then
+        return drawer
+    end
+
+    drawer = SafeCreateFrame("Frame", nil, parent, BACKDROP_TEMPLATE)
+    ApplyBackdrop(drawer, HISTORY_BACKDROP, 0.04, 0.05, 0.07, 0.95, 0.26, 0.56, 0.44, 0.78)
+
+    local headerBg = drawer:CreateTexture(nil, "BACKGROUND", nil, 1)
+    headerBg:SetPoint("TOPLEFT", drawer, "TOPLEFT", 4, -4)
+    headerBg:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -4, -4)
+    headerBg:SetHeight(19)
+    headerBg:SetColorTexture(0.08, 0.11, 0.13, 0.88)
+    drawer.headerBg = headerBg
+
+    local hdrResult = drawer:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hdrResult:SetPoint("TOPLEFT", drawer, "TOPLEFT", 6, -7)
+    hdrResult:SetWidth(STATS_COL_RESULT_W)
+    hdrResult:SetJustifyH("CENTER")
+    hdrResult:SetWordWrap(false)
+    hdrResult:SetTextColor(1.0, 0.82, 0.0)
+    hdrResult:SetText("Result")
+    drawer.hdrResult = hdrResult
+
+    local hdrScale = drawer:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hdrScale:SetPoint("TOPLEFT", drawer, "TOPLEFT", 6 + STATS_COL_RESULT_W + 4, -7)
+    hdrScale:SetWidth(STATS_COL_SCALE_W)
+    hdrScale:SetJustifyH("CENTER")
+    hdrScale:SetWordWrap(false)
+    hdrScale:SetTextColor(1.0, 0.82, 0.0)
+    hdrScale:SetText("Scale")
+    drawer.hdrScale = hdrScale
+
+    local hdrWhen = drawer:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hdrWhen:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -6, -7)
+    hdrWhen:SetWidth(STATS_COL_WHEN_W)
+    hdrWhen:SetJustifyH("RIGHT")
+    hdrWhen:SetWordWrap(false)
+    hdrWhen:SetTextColor(1.0, 0.82, 0.0)
+    hdrWhen:SetText("When")
+    drawer.hdrWhen = hdrWhen
+
+    local hdrDetails = drawer:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    hdrDetails:SetPoint("TOPLEFT", drawer, "TOPLEFT", 6 + STATS_COL_RESULT_W + 4 + STATS_COL_SCALE_W + 6, -7)
+    hdrDetails:SetPoint("RIGHT", hdrWhen, "LEFT", -6, 0)
+    hdrDetails:SetJustifyH("LEFT")
+    hdrDetails:SetWordWrap(false)
+    hdrDetails:SetTextColor(1.0, 0.82, 0.0)
+    hdrDetails:SetText("Details")
+    drawer.hdrDetails = hdrDetails
+
+    local headerDivider = drawer:CreateTexture(nil, "ARTWORK")
+    headerDivider:SetHeight(1)
+    headerDivider:SetPoint("TOPLEFT", drawer, "TOPLEFT", 6, -24)
+    headerDivider:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -6, -24)
+    headerDivider:SetColorTexture(0.32, 0.62, 0.48, 0.48)
+    drawer.headerDivider = headerDivider
+
+    local emptyLine = drawer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    emptyLine:SetPoint("TOPLEFT", drawer, "TOPLEFT", 10, -30)
+    emptyLine:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -10, -30)
+    emptyLine:SetJustifyH("LEFT")
+    emptyLine:SetTextColor(0.62, 0.65, 0.70)
+    emptyLine:SetText("No encounter details recorded.")
+    emptyLine:Hide()
+    drawer.emptyLine = emptyLine
+
+    drawer.eventRows = {}
+    drawer:Hide()
+
+    killStatsDrawerPool[index] = drawer
+    return drawer
+end
+
+local function AcquireKillStatsEventRow(drawer, eventIndex)
+    local subRow = drawer.eventRows[eventIndex]
+    if subRow then
+        return subRow
+    end
+
+    subRow = CreateFrame("Frame", nil, drawer)
+    subRow:SetHeight(STATS_SUBROW_MIN_H)
+    subRow:EnableMouse(true)
+
+    local bg = subRow:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints(subRow)
+    bg:SetColorTexture(0.06, 0.07, 0.10, 0.40)
+    subRow.bg = bg
+
+    local hoverBg = subRow:CreateTexture(nil, "BACKGROUND", nil, 1)
+    hoverBg:SetAllPoints(subRow)
+    hoverBg:SetColorTexture(0.90, 0.74, 0.24, 0.10)
+    hoverBg:Hide()
+    subRow.hoverBg = hoverBg
+
+    local resultText = subRow:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    resultText:SetPoint("TOPLEFT", subRow, "TOPLEFT", 2, -3)
+    resultText:SetWidth(STATS_COL_RESULT_W)
+    resultText:SetJustifyH("CENTER")
+    resultText:SetWordWrap(false)
+    subRow.resultText = resultText
+
+    local scaleText = subRow:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    scaleText:SetPoint("TOPLEFT", subRow, "TOPLEFT", 2 + STATS_COL_RESULT_W + 4, -3)
+    scaleText:SetWidth(STATS_COL_SCALE_W)
+    scaleText:SetJustifyH("CENTER")
+    scaleText:SetWordWrap(false)
+    subRow.scaleText = scaleText
+
+    local whenText = subRow:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    whenText:SetPoint("TOPRIGHT", subRow, "TOPRIGHT", -2, -3)
+    whenText:SetWidth(STATS_COL_WHEN_W)
+    whenText:SetJustifyH("RIGHT")
+    whenText:SetWordWrap(false)
+    whenText:SetTextColor(0.62, 0.65, 0.70)
+    subRow.whenText = whenText
+
+    local detailText = subRow:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    detailText:SetPoint("TOPLEFT", subRow, "TOPLEFT", 2 + STATS_COL_RESULT_W + 4 + STATS_COL_SCALE_W + 6, -3)
+    detailText:SetJustifyH("LEFT")
+    detailText:SetWordWrap(true)
+    if detailText.SetNonSpaceWrap then
+        detailText:SetNonSpaceWrap(false)
+    end
+    detailText:SetTextColor(0.88, 0.89, 0.90)
+    subRow.detailText = detailText
+
+    subRow:SetScript("OnEnter", function(self)
+        self.hoverBg:Show()
+        ShowEncounterSubRowTooltip(self)
+    end)
+    subRow:SetScript("OnLeave", function(self)
+        self.hoverBg:Hide()
+        if GameTooltip then
+            GameTooltip:Hide()
+        end
+    end)
+
+    drawer.eventRows[eventIndex] = subRow
+    return subRow
+end
+
+local function PopulateKillStatsDrawer(drawer, entry, scrollChildWidth)
+    local events = (entry and type(entry.events) == "table") and entry.events or {}
+    local count = #events
+    local drawerWidth = math.max(220, scrollChildWidth - 18)
+    -- Sub-row width = drawerWidth - 8 (4px left/right inset inside drawer)
+    -- Fixed columns inside sub-row: left(2) + Result(48) + gap(4) + Scale(64) + gap(6) + gap(6) + When(58) + right(2) = 190
+    local subRowWidth = math.max(200, drawerWidth - 8)
+    local detailWidth = math.max(60, subRowWidth - (2 + STATS_COL_RESULT_W + 4 + STATS_COL_SCALE_W + 6 + 6 + STATS_COL_WHEN_W + 2))
+
+    local contentY = 27
+    local usedRows = 0
+
+    if count == 0 then
+        drawer.emptyLine:Show()
+        contentY = contentY + 20
+    else
+        drawer.emptyLine:Hide()
+        for i = 1, count do
+            usedRows = i
+            local ev = events[i]
+            local subRow = AcquireKillStatsEventRow(drawer, i)
+            subRow.event = ev
+            subRow.ownerEntry = entry
+
+            if i % 2 == 0 then
+                subRow.bg:SetColorTexture(0.09, 0.11, 0.14, 0.55)
+            else
+                subRow.bg:SetColorTexture(0.05, 0.06, 0.09, 0.35)
+            end
+
+            local isDeath = (ev.type == "DEATH")
+            subRow.resultText:SetText(isDeath and "|cffff5555DEATH|r" or "|cff4ade80KILL|r")
+
+            local scaleLabel, scaleColor = FormatScaleLabelSafe(ev.allyCount, ev.enemyCount)
+            subRow.scaleText:SetText(scaleColor .. scaleLabel .. "|r")
+
+            local relWhen = (ev.timestamp and NS.FormatRelativeTime) and NS.FormatRelativeTime(ev.timestamp) or ""
+            subRow.whenText:SetText(relWhen)
+
+            local detailStr = FormatEncounterDetails(ev, entry)
+            local measuredH = MeasureLineHeight(subRow.detailText, detailStr, detailWidth, 13)
+            local rowH = math.max(STATS_SUBROW_MIN_H, measuredH + 6)
+
+            subRow:ClearAllPoints()
+            subRow:SetPoint("TOPLEFT", drawer, "TOPLEFT", 4, -contentY)
+            subRow:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -4, -contentY)
+            subRow:SetHeight(rowH)
+            subRow:Show()
+
+            contentY = contentY + rowH + 2
+        end
+    end
+
+    for i = usedRows + 1, #drawer.eventRows do
+        drawer.eventRows[i].event = nil
+        drawer.eventRows[i].ownerEntry = nil
+        drawer.eventRows[i]:Hide()
+    end
+
+    local drawerHeight = contentY + 6
+    drawer:SetHeight(drawerHeight)
+    return drawerHeight
+end
+
+RefreshKillStatsView = function()
+    if not mainFrame or not mainFrame.killStatsView then
+        return
+    end
+
+    local sortMode = GetEffectiveKillStatsSortMode()
+    UpdateKillStatsSortDropdownLabel()
+
+    -- Update top-bar totals readout
+    local totalWins, totalDeaths, totalPlayers = 0, 0, 0
+    if NS.DB and NS.DB.GetKillStatsTotals then
+        local w, d, p = NS.DB:GetKillStatsTotals()
+        totalWins = tonumber(w) or 0
+        totalDeaths = tonumber(d) or 0
+        totalPlayers = tonumber(p) or 0
+    end
+    if mainFrame.statsTotalsText then
+        mainFrame.statsTotalsText:SetText(string.format(
+            "|cff4ade80%d %s|r |cff8a8d96·|r |cffff6666%d %s|r |cff9ea3ad(%d %s)|r",
+            totalWins,
+            (totalWins == 1) and "Kill" or "Kills",
+            totalDeaths,
+            (totalDeaths == 1) and "Death" or "Deaths",
+            totalPlayers,
+            (totalPlayers == 1) and "player" or "players"
+        ))
+    end
+
+    local entries = {}
+    if NS.DB and NS.DB.GetAllKillStatsEntries then
+        local all = NS.DB:GetAllKillStatsEntries() or {}
+        local queryLower = string.lower((statsSearchQuery or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+        for i = 1, #all do
+            if MatchesKillStatsSearch(all[i], queryLower) then
+                entries[#entries + 1] = all[i]
+            end
+        end
+    end
+
+    SortKillStatsEntries(entries, sortMode)
+
+    local scrollChild = mainFrame.killStatsScrollChild
+    local scrollChildWidth = GetContentScrollWidth(mainFrame.killStatsScrollFrame)
+    scrollChild:SetWidth(scrollChildWidth)
+
+    if mainFrame.killStatsEmptyText then
+        mainFrame.killStatsEmptyText:SetWidth(math.max(220, scrollChildWidth - 20))
+    end
+
+    local count = #entries
+    local yOffset = 0
+    local usedDrawers = 0
+
+    for i = 1, count do
+        local entry = entries[i]
+        local row = AcquireKillStatsRow(scrollChild, i)
+        row.entry = entry
+
+        local isExpanded = entry.key and (expandedStatsKeys[entry.key] == true) or false
+
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 0, -yOffset)
+        row:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -yOffset)
+
+        local isEven = (i % 2 == 0)
+        local borderR, borderG, borderB, borderA = 0.26, 0.38, 0.32, 0.55
+        if isExpanded then
+            borderR, borderG, borderB, borderA = 0.34, 0.68, 0.52, 0.82
+        end
+        if isEven then
+            ApplyBackdrop(row, ROW_BACKDROP, 0.11, 0.12, 0.16, 0.88, borderR, borderG, borderB, borderA)
+        else
+            ApplyBackdrop(row, ROW_BACKDROP, 0.08, 0.09, 0.13, 0.88, borderR, borderG, borderB, borderA)
+        end
+
+        row.expandText:SetText(isExpanded and "[-]" or "[+]")
+        if isExpanded then
+            row.expandText:SetTextColor(1.0, 0.85, 0.25)
+        else
+            row.expandText:SetTextColor(0.86, 0.72, 0.26)
+        end
+
+        ApplyFactionIconOrFallback(row.factionIcon, row, entry.targetFaction, 29)
+        local rightPad = UpdatePromotionControls(row, entry)
+
+        row.timeText:ClearAllPoints()
+        row.timeText:SetPoint("TOPRIGHT", row, "TOPRIGHT", rightPad, -9)
+        row.nameText:ClearAllPoints()
+        row.nameText:SetPoint("TOPLEFT", row, "TOPLEFT", 49, -7)
+        row.nameText:SetPoint("RIGHT", row.timeText, "LEFT", -6, 0)
+        row.metaText:ClearAllPoints()
+        row.metaText:SetPoint("BOTTOMLEFT", row, "BOTTOMLEFT", 29, 8)
+        row.metaText:SetPoint("BOTTOMRIGHT", row, "BOTTOMRIGHT", rightPad, 8)
+
+        local displayName = FormatPlayerDisplayName(entry.name, entry.targetClass, "|cff6ee7b7")
+        row.nameText:SetText(displayName .. "  " .. FormatWLInline(entry.wins, entry.losses))
+
+        local relTime = (entry.lastEventAt and NS.FormatRelativeTime) and NS.FormatRelativeTime(entry.lastEventAt) or ""
+        row.timeText:SetText(relTime)
+
+        local latestEv = (type(entry.events) == "table") and entry.events[1] or nil
+        local lastZone = (latestEv and type(latestEv.zone) == "string" and latestEv.zone ~= "") and latestEv.zone or nil
+        local metaParts = {}
+        if type(entry.guildName) == "string" and entry.guildName ~= "" then
+            metaParts[#metaParts + 1] = "<" .. entry.guildName .. ">"
+        end
+        if lastZone then
+            metaParts[#metaParts + 1] = "Last encounter: " .. lastZone
+        end
+        if #metaParts > 0 then
+            row.metaText:SetText(table.concat(metaParts, " |cff8a8d96·|r "))
+        else
+            row.metaText:SetText("|cff7d828cOpen world PvP|r")
+        end
+
+        row:Show()
+        yOffset = yOffset + ROW_HEIGHT + ROW_SPACING
+
+        if isExpanded then
+            usedDrawers = usedDrawers + 1
+            local drawer = AcquireKillStatsDrawer(scrollChild, usedDrawers)
+            local drawerHeight = PopulateKillStatsDrawer(drawer, entry, scrollChildWidth)
+            drawer:ClearAllPoints()
+            drawer:SetPoint("TOPLEFT", scrollChild, "TOPLEFT", 14, -yOffset)
+            drawer:SetPoint("TOPRIGHT", scrollChild, "TOPRIGHT", -4, -yOffset)
+            drawer:Show()
+            yOffset = yOffset + drawerHeight + ROW_SPACING
+        end
+    end
+
+    for i = count + 1, #killStatsRowPool do
+        killStatsRowPool[i].entry = nil
+        killStatsRowPool[i]:Hide()
+    end
+
+    for i = usedDrawers + 1, #killStatsDrawerPool do
+        killStatsDrawerPool[i]:Hide()
+    end
+
+    scrollChild:SetHeight((yOffset > 0) and yOffset or 1)
+    if mainFrame.killStatsScrollFrame.UpdateScrollChildRect then
+        mainFrame.killStatsScrollFrame:UpdateScrollChildRect()
+    end
+
+    if count == 0 then
+        if statsSearchQuery and statsSearchQuery:gsub("%s+", "") ~= "" then
+            mainFrame.killStatsEmptyText:SetText("No matching Kill Stats records found.")
+        else
+            mainFrame.killStatsEmptyText:SetText("No open-world PvP kills or deaths recorded yet.\nDefeating or dying to enemy players in the open world logs them here.")
+        end
+        mainFrame.killStatsEmptyText:Show()
+    else
+        mainFrame.killStatsEmptyText:Hide()
     end
 end
 
@@ -2004,6 +3324,28 @@ UpdateFluidLayout = function()
             end
         end
 
+        if mainFrame.recentScrollFrame and mainFrame.recentScrollChild then
+            local recentW = GetContentScrollWidth(mainFrame.recentScrollFrame)
+            mainFrame.recentScrollChild:SetWidth(recentW)
+            if mainFrame.recentEmptyText then
+                mainFrame.recentEmptyText:SetWidth(math.max(220, recentW - 20))
+            end
+            if activeTab == "recent" then
+                RefreshRecentView()
+            end
+        end
+
+        if mainFrame.killStatsScrollFrame and mainFrame.killStatsScrollChild then
+            local statsW = GetContentScrollWidth(mainFrame.killStatsScrollFrame)
+            mainFrame.killStatsScrollChild:SetWidth(statsW)
+            if mainFrame.killStatsEmptyText then
+                mainFrame.killStatsEmptyText:SetWidth(math.max(220, statsW - 20))
+            end
+            if activeTab == "stats" then
+                RefreshKillStatsView()
+            end
+        end
+
         if mainFrame.settingsScrollFrame and mainFrame.settingsScrollChild then
             local settingsW = GetContentScrollWidth(mainFrame.settingsScrollFrame)
             LayoutSettingsView(settingsW)
@@ -2034,6 +3376,12 @@ local function SwitchTab(tabKey)
 
     local isListTab = (activeTab == "kos" or activeTab == "watch")
     mainFrame.listView:SetShown(isListTab)
+    if mainFrame.recentView then
+        mainFrame.recentView:SetShown(activeTab == "recent")
+    end
+    if mainFrame.killStatsView then
+        mainFrame.killStatsView:SetShown(activeTab == "stats")
+    end
     mainFrame.settingsView:SetShown(activeTab == "settings")
     mainFrame.commandsView:SetShown(activeTab == "commands")
 
@@ -2074,20 +3422,27 @@ local function CreateNavButton(parent, tabKey, labelText, yOffset, badgeColor)
     activeBar:Hide()
     btn.activeBar = activeBar
 
-    local label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("LEFT", btn, "LEFT", 10, 0)
-    label:SetJustifyH("LEFT")
-    label:SetText(labelText)
-    btn.label = label
-
+    local badge = nil
     if badgeColor then
-        local badge = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        badge = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         badge:SetPoint("RIGHT", btn, "RIGHT", -8, 0)
         badge:SetJustifyH("RIGHT")
         badge:SetTextColor(badgeColor[1], badgeColor[2], badgeColor[3])
         badge:SetText("0")
         btn.badge = badge
     end
+
+    local label = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    label:SetPoint("LEFT", btn, "LEFT", 10, 0)
+    if badge then
+        label:SetPoint("RIGHT", badge, "LEFT", -4, 0)
+    else
+        label:SetPoint("RIGHT", btn, "RIGHT", -8, 0)
+    end
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
+    label:SetText(labelText)
+    btn.label = label
 
     btn:SetScript("OnClick", function()
         SwitchTab(tabKey)
@@ -2243,6 +3598,317 @@ local function BuildListView(contentArea)
     mainFrame.scrollFrame = scrollFrame
     mainFrame.scrollChild = scrollChild
     mainFrame.emptyText = emptyText
+end
+
+local function BuildRecentView(contentArea)
+    local recentView = CreateFrame("Frame", nil, contentArea)
+    recentView:SetAllPoints(contentArea)
+    recentView:Hide()
+
+    local headerLabel = recentView:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    headerLabel:SetPoint("TOPLEFT", recentView, "TOPLEFT", 2, -3)
+    headerLabel:SetText("|cff93c5fdRecently Seen|r")
+    mainFrame.recentHeaderLabel = headerLabel
+
+    local clearAllBtn = SafeCreateFrame("Button", nil, recentView, "UIPanelButtonTemplate")
+    clearAllBtn:SetSize(48, 20)
+    clearAllBtn:SetPoint("TOPRIGHT", recentView, "TOPRIGHT", 0, 0)
+    if clearAllBtn.SetText then
+        clearAllBtn:SetText("Clear")
+    end
+    clearAllBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
+        if StaticPopup_Show then
+            StaticPopup_Show("GUILDKOS_CONFIRM_CLEAR_RECENT")
+        elseif NS.DB and NS.DB.ClearRecentlySeen then
+            NS.DB:ClearRecentlySeen()
+        end
+    end)
+    mainFrame.recentClearBtn = clearAllBtn
+
+    local sortDropdown = CreateDropdownButton(recentView, {
+        width = 126,
+        height = 20,
+        hasSpeaker = false,
+        onOpen = function(triggerBtn)
+            local currentMode = GetEffectiveRecentSortMode()
+            local items = {
+                { value = "recent", label = "Last Seen" },
+                { value = "name", label = "Name A-Z" },
+                { value = "wins", label = "Most Kills" },
+                { value = "losses", label = "Most Deaths" },
+            }
+            OpenDropdownMenu(triggerBtn, {
+                items = items,
+                selectedValue = currentMode,
+                showPreview = false,
+                maxVisible = 6,
+                minWidth = 126,
+                alignRight = true,
+                onSelect = function(opt)
+                    local settings = GetSettingsSafe()
+                    if settings then
+                        settings.recentSortMode = opt.value
+                    end
+                    UpdateRecentSortDropdownLabel()
+                    RefreshRecentView()
+                end,
+            })
+        end,
+    })
+    sortDropdown:SetPoint("RIGHT", clearAllBtn, "LEFT", -6, 0)
+    sortDropdown:SetValueText("Sort: Last Seen")
+    mainFrame.recentSortDropdown = sortDropdown
+
+    local subtitleLabel = recentView:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    subtitleLabel:SetPoint("LEFT", headerLabel, "RIGHT", 6, 0)
+    subtitleLabel:SetPoint("RIGHT", sortDropdown, "LEFT", -6, 0)
+    subtitleLabel:SetJustifyH("LEFT")
+    subtitleLabel:SetWordWrap(false)
+    subtitleLabel:SetTextColor(0.58, 0.62, 0.68)
+    subtitleLabel:SetText("(Last 50 enemies · Open world)")
+    mainFrame.recentSubtitleLabel = subtitleLabel
+
+    -- Search box container
+    local searchBg = SafeCreateFrame("Frame", nil, recentView, BACKDROP_TEMPLATE)
+    searchBg:SetPoint("TOPLEFT", recentView, "TOPLEFT", 0, -26)
+    searchBg:SetPoint("TOPRIGHT", recentView, "TOPRIGHT", 0, -26)
+    searchBg:SetHeight(24)
+    ApplyBackdrop(searchBg, INSET_BACKDROP, 0.03, 0.04, 0.06, 0.95, 0.36, 0.48, 0.64, 0.85)
+
+    local searchBox = CreateFrame("EditBox", nil, searchBg)
+    searchBox:SetPoint("TOPLEFT", searchBg, "TOPLEFT", 8, -3)
+    searchBox:SetPoint("BOTTOMRIGHT", searchBg, "BOTTOMRIGHT", -22, 3)
+    ApplyEditBoxFont(searchBox)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetMaxLetters(64)
+    searchBox:SetTextColor(1, 1, 1)
+
+    local searchPlaceholder = searchBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    searchPlaceholder:SetPoint("LEFT", searchBg, "LEFT", 9, 0)
+    searchPlaceholder:SetText("Search player, guild, or zone...")
+
+    local clearSearchBtn = CreateFrame("Button", nil, searchBg)
+    clearSearchBtn:SetSize(16, 16)
+    clearSearchBtn:SetPoint("RIGHT", searchBg, "RIGHT", -4, 0)
+    local clearLabel = clearSearchBtn:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    clearLabel:SetAllPoints(clearSearchBtn)
+    clearLabel:SetText("x")
+    clearSearchBtn:Hide()
+    clearSearchBtn:SetScript("OnClick", function()
+        searchBox:SetText("")
+        searchBox:ClearFocus()
+    end)
+
+    searchBox:SetScript("OnTextChanged", function(self)
+        recentSearchQuery = self:GetText() or ""
+        local isEmpty = (recentSearchQuery == "")
+        searchPlaceholder:SetShown(isEmpty)
+        clearSearchBtn:SetShown(not isEmpty)
+        RefreshRecentView()
+    end)
+    searchBox:SetScript("OnEscapePressed", function(self)
+        self:ClearFocus()
+    end)
+    searchBox:SetScript("OnEnterPressed", function(self)
+        self:ClearFocus()
+    end)
+    searchBg:EnableMouse(true)
+    searchBg:SetScript("OnMouseDown", function()
+        CloseActiveDropdown()
+        searchBox:SetFocus()
+    end)
+    mainFrame.recentSearchBox = searchBox
+
+    -- Inset list container
+    local listContainer = SafeCreateFrame("Frame", nil, recentView, BACKDROP_TEMPLATE)
+    listContainer:SetPoint("TOPLEFT", recentView, "TOPLEFT", 0, -56)
+    listContainer:SetPoint("BOTTOMRIGHT", recentView, "BOTTOMRIGHT", 0, 0)
+    ApplyBackdrop(listContainer, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.36, 0.48, 0.64, 0.85)
+
+    local scrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSRecentScrollFrame", listContainer, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", listContainer, "TOPLEFT", 6, -6)
+    scrollFrame:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -26, 6)
+    if scrollFrame.HookScript then
+        pcall(scrollFrame.HookScript, scrollFrame, "OnVerticalScroll", function()
+            CloseActiveDropdown()
+        end)
+    end
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(376, 1)
+    if scrollFrame.SetScrollChild then
+        scrollFrame:SetScrollChild(scrollChild)
+    end
+
+    local emptyText = listContainer:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    emptyText:SetPoint("CENTER", listContainer, "CENTER", -8, 6)
+    emptyText:SetWidth(330)
+    emptyText:SetJustifyH("CENTER")
+    emptyText:SetTextColor(0.65, 0.67, 0.72)
+    emptyText:Hide()
+
+    mainFrame.recentView = recentView
+    mainFrame.recentScrollFrame = scrollFrame
+    mainFrame.recentScrollChild = scrollChild
+    mainFrame.recentEmptyText = emptyText
+    mainFrame.recentRowPool = recentRowPool
+end
+
+local function BuildKillStatsView(contentArea)
+    local killStatsView = CreateFrame("Frame", nil, contentArea)
+    killStatsView:SetAllPoints(contentArea)
+    killStatsView:Hide()
+
+    local headerLabel = killStatsView:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    headerLabel:SetPoint("TOPLEFT", killStatsView, "TOPLEFT", 2, -3)
+    headerLabel:SetText("|cff6ee7b7Kill Stats|r")
+    mainFrame.statsHeaderLabel = headerLabel
+
+    local clearAllBtn = SafeCreateFrame("Button", nil, killStatsView, "UIPanelButtonTemplate")
+    clearAllBtn:SetSize(48, 20)
+    clearAllBtn:SetPoint("TOPRIGHT", killStatsView, "TOPRIGHT", 0, 0)
+    if clearAllBtn.SetText then
+        clearAllBtn:SetText("Clear")
+    end
+    clearAllBtn:SetScript("OnClick", function()
+        CloseActiveDropdown()
+        if StaticPopup_Show then
+            StaticPopup_Show("GUILDKOS_CONFIRM_CLEAR_STATS")
+        elseif NS.DB and NS.DB.ClearKillStats then
+            expandedStatsKeys = {}
+            NS.DB:ClearKillStats()
+        end
+    end)
+    mainFrame.statsClearBtn = clearAllBtn
+
+    local sortDropdown = CreateDropdownButton(killStatsView, {
+        width = 134,
+        height = 20,
+        hasSpeaker = false,
+        onOpen = function(triggerBtn)
+            local currentMode = GetEffectiveKillStatsSortMode()
+            local items = {
+                { value = "recent", label = "Last Encounter" },
+                { value = "wins", label = "Most Kills" },
+                { value = "losses", label = "Most Deaths" },
+                { value = "name", label = "Name A-Z" },
+            }
+            OpenDropdownMenu(triggerBtn, {
+                items = items,
+                selectedValue = currentMode,
+                showPreview = false,
+                maxVisible = 6,
+                minWidth = 134,
+                alignRight = true,
+                onSelect = function(opt)
+                    local settings = GetSettingsSafe()
+                    if settings then
+                        settings.killStatsSortMode = opt.value
+                    end
+                    UpdateKillStatsSortDropdownLabel()
+                    RefreshKillStatsView()
+                end,
+            })
+        end,
+    })
+    sortDropdown:SetPoint("RIGHT", clearAllBtn, "LEFT", -6, 0)
+    sortDropdown:SetValueText("Sort: Last Encounter")
+    mainFrame.statsSortDropdown = sortDropdown
+
+    local totalsText = killStatsView:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    totalsText:SetPoint("LEFT", headerLabel, "RIGHT", 8, 0)
+    totalsText:SetPoint("RIGHT", sortDropdown, "LEFT", -6, 0)
+    totalsText:SetJustifyH("LEFT")
+    totalsText:SetWordWrap(false)
+    totalsText:SetText("|cff4ade800 Kills|r |cff8a8d96·|r |cffff66660 Deaths|r |cff9ea3ad(0 players)|r")
+    mainFrame.statsTotalsText = totalsText
+
+    -- Search box container
+    local searchBg = SafeCreateFrame("Frame", nil, killStatsView, BACKDROP_TEMPLATE)
+    searchBg:SetPoint("TOPLEFT", killStatsView, "TOPLEFT", 0, -26)
+    searchBg:SetPoint("TOPRIGHT", killStatsView, "TOPRIGHT", 0, -26)
+    searchBg:SetHeight(24)
+    ApplyBackdrop(searchBg, INSET_BACKDROP, 0.03, 0.04, 0.06, 0.95, 0.28, 0.56, 0.44, 0.85)
+
+    local searchBox = CreateFrame("EditBox", nil, searchBg)
+    searchBox:SetPoint("TOPLEFT", searchBg, "TOPLEFT", 8, -3)
+    searchBox:SetPoint("BOTTOMRIGHT", searchBg, "BOTTOMRIGHT", -22, 3)
+    ApplyEditBoxFont(searchBox)
+    searchBox:SetAutoFocus(false)
+    searchBox:SetMaxLetters(64)
+    searchBox:SetTextColor(1, 1, 1)
+
+    local searchPlaceholder = searchBg:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    searchPlaceholder:SetPoint("LEFT", searchBg, "LEFT", 9, 0)
+    searchPlaceholder:SetText("Search player, guild, or zone...")
+
+    local clearSearchBtn = CreateFrame("Button", nil, searchBg)
+    clearSearchBtn:SetSize(16, 16)
+    clearSearchBtn:SetPoint("RIGHT", searchBg, "RIGHT", -4, 0)
+    local clearLabel = clearSearchBtn:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    clearLabel:SetAllPoints(clearSearchBtn)
+    clearLabel:SetText("x")
+    clearSearchBtn:Hide()
+    clearSearchBtn:SetScript("OnClick", function()
+        searchBox:SetText("")
+        searchBox:ClearFocus()
+    end)
+
+    searchBox:SetScript("OnTextChanged", function(self)
+        statsSearchQuery = self:GetText() or ""
+        local isEmpty = (statsSearchQuery == "")
+        searchPlaceholder:SetShown(isEmpty)
+        clearSearchBtn:SetShown(not isEmpty)
+        RefreshKillStatsView()
+    end)
+    searchBox:SetScript("OnEscapePressed", function(self)
+        self:ClearFocus()
+    end)
+    searchBox:SetScript("OnEnterPressed", function(self)
+        self:ClearFocus()
+    end)
+    searchBg:EnableMouse(true)
+    searchBg:SetScript("OnMouseDown", function()
+        CloseActiveDropdown()
+        searchBox:SetFocus()
+    end)
+    mainFrame.statsSearchBox = searchBox
+
+    -- Inset list container
+    local listContainer = SafeCreateFrame("Frame", nil, killStatsView, BACKDROP_TEMPLATE)
+    listContainer:SetPoint("TOPLEFT", killStatsView, "TOPLEFT", 0, -56)
+    listContainer:SetPoint("BOTTOMRIGHT", killStatsView, "BOTTOMRIGHT", 0, 0)
+    ApplyBackdrop(listContainer, INSET_BACKDROP, 0.04, 0.05, 0.07, 0.94, 0.28, 0.56, 0.44, 0.85)
+
+    local scrollFrame = SafeCreateFrame("ScrollFrame", "GuildKoSKillStatsScrollFrame", listContainer, "UIPanelScrollFrameTemplate")
+    scrollFrame:SetPoint("TOPLEFT", listContainer, "TOPLEFT", 6, -6)
+    scrollFrame:SetPoint("BOTTOMRIGHT", listContainer, "BOTTOMRIGHT", -26, 6)
+    if scrollFrame.HookScript then
+        pcall(scrollFrame.HookScript, scrollFrame, "OnVerticalScroll", function()
+            CloseActiveDropdown()
+        end)
+    end
+
+    local scrollChild = CreateFrame("Frame", nil, scrollFrame)
+    scrollChild:SetSize(376, 1)
+    if scrollFrame.SetScrollChild then
+        scrollFrame:SetScrollChild(scrollChild)
+    end
+
+    local emptyText = listContainer:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+    emptyText:SetPoint("CENTER", listContainer, "CENTER", -8, 6)
+    emptyText:SetWidth(330)
+    emptyText:SetJustifyH("CENTER")
+    emptyText:SetTextColor(0.65, 0.67, 0.72)
+    emptyText:Hide()
+
+    mainFrame.killStatsView = killStatsView
+    mainFrame.killStatsScrollFrame = scrollFrame
+    mainFrame.killStatsScrollChild = scrollChild
+    mainFrame.killStatsEmptyText = emptyText
+    mainFrame.killStatsRowPool = killStatsRowPool
+    mainFrame.killStatsDrawerPool = killStatsDrawerPool
 end
 
 local function BuildSettingsView(contentArea)
@@ -2741,14 +4407,18 @@ local function EnsureMainFrame()
 
     CreateNavButton(sidebar, "kos", "Kill on Sight", -8, { 1.0, 0.36, 0.36 })
     CreateNavButton(sidebar, "watch", "Watch List", -42, { 0.95, 0.78, 0.18 })
-    CreateNavButton(sidebar, "settings", "Settings", -84, nil)
-    CreateNavButton(sidebar, "commands", "Commands", -118, nil)
+    CreateNavButton(sidebar, "recent", "Recently Seen", -76, { 0.58, 0.77, 0.99 })
+    CreateNavButton(sidebar, "stats", "Kill Stats", -110, { 0.43, 0.91, 0.72 })
 
     local navSep = sidebar:CreateTexture(nil, "ARTWORK")
     navSep:SetHeight(1)
-    navSep:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 10, -78)
-    navSep:SetPoint("TOPRIGHT", sidebar, "TOPRIGHT", -10, -78)
+    navSep:SetPoint("TOPLEFT", sidebar, "TOPLEFT", 10, -146)
+    navSep:SetPoint("TOPRIGHT", sidebar, "TOPRIGHT", -10, -146)
     navSep:SetColorTexture(0.55, 0.46, 0.22, 0.40)
+
+    CreateNavButton(sidebar, "settings", "Settings", -152, nil)
+    CreateNavButton(sidebar, "commands", "Commands", -186, nil)
+    mainFrame.navButtons = navButtons
 
     -- Sidebar footer: version & live sync peer count
     local footerDivider = sidebar:CreateTexture(nil, "ARTWORK")
@@ -2780,6 +4450,8 @@ local function EnsureMainFrame()
     mainFrame.contentArea = contentArea
 
     BuildListView(contentArea)
+    BuildRecentView(contentArea)
+    BuildKillStatsView(contentArea)
     BuildSettingsView(contentArea)
     BuildCommandsView(contentArea)
 
@@ -2848,6 +4520,10 @@ function UI:Refresh()
     UpdateHeaderAndNav()
     if activeTab == "kos" or activeTab == "watch" then
         RefreshListView()
+    elseif activeTab == "recent" then
+        RefreshRecentView()
+    elseif activeTab == "stats" then
+        RefreshKillStatsView()
     elseif activeTab == "settings" then
         RefreshSettingsView()
     end
@@ -2900,6 +4576,24 @@ function UI:Init()
         NS.RegisterCallback("LIST_UPDATED", function()
             if mainFrame and mainFrame:IsShown() then
                 UI:Refresh()
+            end
+        end)
+        NS.RegisterCallback("RECENTLY_SEEN_UPDATED", function()
+            if mainFrame and mainFrame:IsShown() then
+                UpdateHeaderAndNav()
+                if activeTab == "recent" then
+                    RefreshRecentView()
+                end
+            end
+        end)
+        NS.RegisterCallback("KILL_STATS_UPDATED", function()
+            if mainFrame and mainFrame:IsShown() then
+                UpdateHeaderAndNav()
+                if activeTab == "stats" then
+                    RefreshKillStatsView()
+                elseif activeTab == "recent" then
+                    RefreshRecentView()
+                end
             end
         end)
         NS.RegisterCallback("SETTINGS_UPDATED", function()

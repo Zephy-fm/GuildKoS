@@ -34,6 +34,9 @@ NS.KILL_AGGREGATE_WINDOW = 1.2
 NS.KILL_MAX_NAMES = 5
 NS.MAX_KILL_HISTORY = 25
 NS.KILL_HISTORY_DEDUP_WINDOW = 10
+NS.MAX_RECENTLY_SEEN = 50
+NS.MAX_KILL_STATS_EVENTS = 50
+NS.AGGRESSOR_WINDOW = 15
 NS.SOUND_CHANNELS = { "Master", "SFX", "Dialog", "Ambience" }
 
 local VALID_SOUND_CHANNELS = {
@@ -206,12 +209,52 @@ function NS.GetGuildKey()
     if not IsInGuild or not IsInGuild() then
         return nil, nil
     end
-    local guildName = GetGuildInfo and GetGuildInfo("player")
-    if not guildName or guildName == "" then
+    if type(GetGuildInfo) ~= "function" then
         return nil, nil
     end
-    local realm = (GetRealmName and GetRealmName()) or "UnknownRealm"
+    local okGuild, guildName = pcall(GetGuildInfo, "player")
+    if not okGuild or IsSecretValue(guildName) or type(guildName) ~= "string" or guildName == "" then
+        return nil, nil
+    end
+    local realm = "UnknownRealm"
+    if type(GetRealmName) == "function" then
+        local okRealm, r = pcall(GetRealmName)
+        if okRealm and not IsSecretValue(r) and type(r) == "string" and r ~= "" then
+            realm = r
+        end
+    end
     return realm .. ":" .. guildName, guildName
+end
+
+-- Return personal local database scope key ("Realm:Faction")
+function NS.GetPersonalScopeKey()
+    local realm = "UnknownRealm"
+    if type(GetRealmName) == "function" then
+        local okRealm, r = pcall(GetRealmName)
+        if okRealm and not IsSecretValue(r) and type(r) == "string" and r ~= "" then
+            realm = r
+        end
+    end
+    local faction = (NS.GetPlayerFaction and NS.GetPlayerFaction()) or "Unknown"
+    return realm .. ":" .. faction
+end
+
+-- Format encounter scale label ("1v1", "3v1", "RAIDv1", "RAIDvRAID") and 3-tier color code
+function NS.FormatScaleLabel(allyCount, enemyCount)
+    local a = math.max(1, math.floor(tonumber(allyCount) or 1))
+    local e = math.max(1, math.floor(tonumber(enemyCount) or 1))
+    local left = (a > 5) and "RAID" or tostring(a)
+    local right = (e > 5) and "RAID" or tostring(e)
+    local label = left .. "v" .. right
+    local colorCode
+    if a > 5 or e > 5 then
+        colorCode = "|cffff9933"
+    elseif a > 1 or e > 1 then
+        colorCode = "|cff60a5fa"
+    else
+        colorCode = "|cff4ade80"
+    end
+    return label, colorCode
 end
 
 -- Wrap text in class color escape sequence (fallback white)
@@ -851,6 +894,8 @@ lifecycleFrame:SetScript("OnEvent", function(_, event, arg1)
         RequestGuildRosterUpdate()
         lastGuildKey = NS.GetGuildKey()
         NS.FireCallback("LIST_UPDATED")
+        NS.FireCallback("RECENTLY_SEEN_UPDATED")
+        NS.FireCallback("KILL_STATS_UPDATED")
         NS.FireCallback("WORLD_STATE_CHANGED", NS.IsInOpenWorld())
 
         if not initialSyncScheduled then

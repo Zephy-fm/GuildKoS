@@ -10,17 +10,23 @@ local lastKosAlertGlobal = nil
 local lastWatchAlertByPlayer = {}
 local lastWatchAlertGlobal = nil
 local lastOutboundKill = {}
+local lastPersonalKill = {}
 local lastKillAnnounced = {}
 local pendingKills = {}
 local seenAliveInCombat = {}
+local recentEnemyMeta = {}
+local recentAggressors = {}
 local notifiedGroupKeys = {}
 
 local ALIVE_KILL_WINDOW = 20
+local RECENT_ENEMY_META_TTL = 180
+local MAX_RECENT_ENEMY_META = 150
 
 local cleanupTicker = nil
 local eventFrame = nil
 local initialized = false
 local lastSightingUIRefresh = 0
+local lastEnemyMetaPrune = 0
 local selfKillPattern = nil
 local honorGainPatterns = nil
 
@@ -133,9 +139,17 @@ local function CleanupExpiredSightings()
         end
     end
 
-    for key, seenAt in pairs(seenAliveInCombat) do
+    for key, info in pairs(seenAliveInCombat) do
+        local seenAt = type(info) == "table" and info.seenAt or (type(info) == "number" and info or 0)
         if (now - seenAt) > ALIVE_KILL_WINDOW then
             seenAliveInCombat[key] = nil
+        end
+    end
+
+    local aggWindow = NS.AGGRESSOR_WINDOW or 15
+    for key, info in pairs(recentAggressors) do
+        if type(info) ~= "table" or (now - (info.lastInteraction or 0)) > aggWindow then
+            recentAggressors[key] = nil
         end
     end
 
@@ -480,6 +494,17 @@ local function IsUnitHostile(unit)
     return not checkedAny
 end
 
+local function IsUnitDeadOrGhostSafe(unit)
+    if type(UnitIsDeadOrGhost) ~= "function" then
+        return false
+    end
+    local ok, deadOrGhost = pcall(UnitIsDeadOrGhost, unit)
+    if not ok or IsSecret(deadOrGhost) then
+        return true
+    end
+    return deadOrGhost == true
+end
+
 local function IsUnitAlive(unit)
     if type(UnitIsDeadOrGhost) ~= "function" then
         return false
@@ -502,87 +527,8 @@ local function IsUnitDead(unit)
     return isDead == true
 end
 
-local function RecordDirectKill(victimRawName)
-    if not IsOpenWorld() then
-        return
-    end
-    if IsSecret(victimRawName) or type(victimRawName) ~= "string" then
-        return
-    end
-    if not (NS.DB and NS.DB.GetEntry) then
-        return
-    end
-
-    local victimKey = NS.NameKey(victimRawName)
-    if not victimKey then
-        return
-    end
-
-    local entry = NS.DB:GetEntry(victimKey)
-    if not entry or entry.listType ~= NS.LIST_KOS then
-        return
-    end
-
-    local now = Now()
-    local cooldown = NS.KILL_COOLDOWN or 5
-    local lastSent = lastOutboundKill[victimKey]
-    if lastSent and (now - lastSent) < cooldown then
-        return
-    end
-    lastOutboundKill[victimKey] = now
-
-    local okInfo, playerName, playerClass = pcall(NS.GetPlayerInfo)
-    if not okInfo or IsSecret(playerName) or type(playerName) ~= "string" or playerName == "" then
-        return
-    end
-    if IsSecret(playerClass) or type(playerClass) ~= "string" then
-        playerClass = nil
-    end
-
-    local zone = GetCurrentZoneName()
-
-    if NS.Comm and NS.Comm.BroadcastKill then
-        NS.Comm:BroadcastKill(entry.name, playerName, playerClass, zone)
-    end
-
-    Detector:HandleIncomingKill(entry.name, playerName, playerClass, zone)
-end
-
-local function ObserveKoSLifeState(unit, entry)
-    if not IsOpenWorld() then
-        return
-    end
-    if not entry or entry.listType ~= NS.LIST_KOS then
-        return
-    end
-    if not IsAliveTrackableUnit(unit) then
-        return
-    end
-
-    local now = Now()
-    local key = entry.key
-
-    if IsUnitDead(unit) then
-        local seenAt = seenAliveInCombat[key]
-        if seenAt then
-            seenAliveInCombat[key] = nil
-            if (now - seenAt) <= ALIVE_KILL_WINDOW then
-                RecordDirectKill(entry.name)
-            end
-        end
-        return
-    end
-
-    if IsUnitHostile(unit) and IsUnitAlive(unit) and (IsPlayerInCombat() or unit == "target") then
-        seenAliveInCombat[key] = now
-    end
-end
-
-local function ResolveUnitEntry(unit)
+local function ExtractUnitMeta(unit)
     if IsSecret(unit) or type(unit) ~= "string" or unit == "" then
-        return nil
-    end
-    if not (NS.DB and NS.DB.GetEntry) then
         return nil
     end
     if type(UnitExists) ~= "function" or type(UnitIsPlayer) ~= "function" then
@@ -602,40 +548,27 @@ local function ResolveUnitEntry(unit)
     local normName = nil
     if NS.GetUnitNameNormalized then
         local okNorm, value = pcall(NS.GetUnitNameNormalized, unit)
-        if okNorm and type(value) == "string" and not IsSecret(value) then
+        if okNorm and type(value) == "string" and not IsSecret(value) and value ~= "" then
             normName = value
         end
     elseif type(GetUnitName) == "function" then
         local okFull, fullName = pcall(GetUnitName, unit, false)
         if okFull and type(fullName) == "string" and not IsSecret(fullName) then
-            normName = NS.NormalizeName(fullName)
+            normName = NS.NormalizeName and NS.NormalizeName(fullName) or nil
         end
     elseif type(UnitName) == "function" then
         local okName, rawName = pcall(UnitName, unit)
         if okName and type(rawName) == "string" and not IsSecret(rawName) then
-            normName = NS.NormalizeName(rawName)
+            normName = NS.NormalizeName and NS.NormalizeName(rawName) or nil
         end
     end
     if not normName then
         return nil
     end
 
-    local key = NS.NameKey(normName)
+    local key = NS.NameKey and NS.NameKey(normName) or nil
     if not key then
         return nil
-    end
-
-    return NS.DB:GetEntry(key)
-end
-
-local function ScanUnit(unit)
-    if not IsOpenWorld() then
-        return
-    end
-
-    local entry = ResolveUnitEntry(unit)
-    if not entry then
-        return
     end
 
     local classFile = nil
@@ -643,6 +576,14 @@ local function ScanUnit(unit)
         local okClass, _, cf = pcall(UnitClass, unit)
         if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
             classFile = cf
+        end
+    end
+
+    local faction = nil
+    if NS.GetUnitFaction then
+        local okUF, uf = pcall(NS.GetUnitFaction, unit)
+        if okUF and type(uf) == "string" and not IsSecret(uf) and uf ~= "" then
+            faction = uf
         end
     end
 
@@ -654,19 +595,504 @@ local function ScanUnit(unit)
         end
     end
 
-    local unitFaction = nil
-    if NS.GetUnitFaction then
-        local okUF, uf = pcall(NS.GetUnitFaction, unit)
-        if okUF and type(uf) == "string" and not IsSecret(uf) and uf ~= "" then
-            unitFaction = uf
+    local level = nil
+    if type(UnitLevel) == "function" then
+        local okLevel, lvl = pcall(UnitLevel, unit)
+        if okLevel and not IsSecret(lvl) and type(lvl) == "number" and lvl > 0 then
+            level = math.floor(lvl)
         end
     end
-    if unitFaction and NS.DB and NS.DB.UpdateTargetFaction then
-        NS.DB:UpdateTargetFaction(entry.key, unitFaction)
+
+    local guildName = nil
+    if type(GetGuildInfo) == "function" then
+        local okGuild, gName = pcall(GetGuildInfo, unit)
+        if okGuild and type(gName) == "string" and not IsSecret(gName) then
+            local cleanedGuild = string.match(gName, "^%s*(.-)%s*$")
+            if cleanedGuild and cleanedGuild ~= "" then
+                guildName = cleanedGuild
+            end
+        end
     end
 
-    HandleDetectedEntry(entry, classFile, isSameFaction, unitFaction)
-    ObserveKoSLifeState(unit, entry)
+    return {
+        name = normName,
+        key = key,
+        classFile = classFile,
+        faction = faction,
+        isSameFaction = isSameFaction,
+        level = level,
+        guildName = guildName,
+    }
+end
+
+local function PruneRecentEnemyMeta(now)
+    local count = 0
+    for key, info in pairs(recentEnemyMeta) do
+        if type(info) ~= "table" or (now - (info.lastSeen or 0)) > RECENT_ENEMY_META_TTL then
+            recentEnemyMeta[key] = nil
+        else
+            count = count + 1
+        end
+    end
+
+    if count > MAX_RECENT_ENEMY_META then
+        local entries = {}
+        for key, info in pairs(recentEnemyMeta) do
+            entries[#entries + 1] = {
+                key = key,
+                lastSeen = info.lastSeen or 0,
+            }
+        end
+        table.sort(entries, function(a, b)
+            return a.lastSeen < b.lastSeen
+        end)
+        local toRemove = count - MAX_RECENT_ENEMY_META
+        for i = 1, toRemove do
+            recentEnemyMeta[entries[i].key] = nil
+        end
+    end
+end
+
+local function CacheRecentEnemyMeta(meta)
+    if not meta or not meta.key then
+        return
+    end
+    local now = Now()
+    local existing = recentEnemyMeta[meta.key]
+    recentEnemyMeta[meta.key] = {
+        name = meta.name,
+        targetClass = meta.classFile or (existing and existing.targetClass) or nil,
+        targetFaction = meta.faction or (existing and existing.targetFaction) or nil,
+        guildName = meta.guildName or (existing and existing.guildName) or nil,
+        lastSeen = now,
+    }
+    if (now - lastEnemyMetaPrune) >= 30 then
+        lastEnemyMetaPrune = now
+        PruneRecentEnemyMeta(now)
+    end
+end
+
+local function TrackAggressor(unit, preExtractedMeta)
+    if not IsOpenWorld() then
+        return
+    end
+    if IsSecret(unit) or type(unit) ~= "string" or unit == "" then
+        return
+    end
+
+    local meta = preExtractedMeta or ExtractUnitMeta(unit)
+    if not meta or meta.isSameFaction ~= false then
+        return
+    end
+    if IsUnitDeadOrGhostSafe(unit) then
+        return
+    end
+
+    local engaged = false
+    if type(UnitIsUnit) == "function" then
+        local okTarget, targetingPlayer = pcall(UnitIsUnit, unit .. "target", "player")
+        if okTarget and not IsSecret(targetingPlayer) and targetingPlayer == true then
+            engaged = true
+        end
+    end
+    if not engaged and unit == "target" and IsPlayerInCombat() then
+        engaged = true
+    end
+    if not engaged then
+        return
+    end
+
+    local now = Now()
+    CacheRecentEnemyMeta(meta)
+
+    local existing = recentAggressors[meta.key]
+    recentAggressors[meta.key] = {
+        key = meta.key,
+        name = meta.name,
+        targetClass = meta.classFile or (existing and existing.targetClass) or nil,
+        targetFaction = meta.faction or (existing and existing.targetFaction) or nil,
+        guildName = meta.guildName or (existing and existing.guildName) or nil,
+        lastInteraction = now,
+    }
+
+    if IsAliveTrackableUnit(unit) and IsUnitHostile(unit) and (IsPlayerInCombat() or unit == "target") then
+        local existingSeen = seenAliveInCombat[meta.key]
+        seenAliveInCombat[meta.key] = {
+            name = meta.name,
+            targetClass = meta.classFile or (type(existingSeen) == "table" and existingSeen.targetClass) or nil,
+            targetFaction = meta.faction or (type(existingSeen) == "table" and existingSeen.targetFaction) or nil,
+            guildName = meta.guildName or (type(existingSeen) == "table" and existingSeen.guildName) or nil,
+            seenAt = now,
+        }
+    end
+end
+
+local function CollectNearbyVisibleAllies()
+    local inRaid = false
+    if type(IsInRaid) == "function" then
+        local okRaid, val = pcall(IsInRaid)
+        if okRaid and not IsSecret(val) and val == true then
+            inRaid = true
+        end
+    end
+
+    local inGroup = inRaid
+    if not inGroup and type(IsInGroup) == "function" then
+        local okGroup, val = pcall(IsInGroup)
+        if okGroup and not IsSecret(val) and val == true then
+            inGroup = true
+        end
+    end
+
+    if not inGroup then
+        return {}, 1
+    end
+
+    local prefix = inRaid and "raid" or "party"
+    local maxCount
+    if inRaid then
+        maxCount = 40
+        if type(GetNumGroupMembers) == "function" then
+            local okNum, num = pcall(GetNumGroupMembers)
+            if okNum and not IsSecret(num) and type(num) == "number" and num >= 0 then
+                maxCount = math.min(40, math.floor(num))
+            end
+        end
+    else
+        maxCount = 4
+    end
+
+    local maxAllies = math.max(0, (NS.KILL_MAX_NAMES or 5) - 1)
+    local allies = {}
+    local seenAllyKeys = {}
+    local totalAllyCount = 1
+
+    for i = 1, maxCount do
+        local u = prefix .. i
+        local isSelf = false
+        if type(UnitIsUnit) == "function" then
+            local okSelf, same = pcall(UnitIsUnit, u, "player")
+            if okSelf and not IsSecret(same) and same == true then
+                isSelf = true
+            end
+        end
+
+        if not isSelf then
+            local exists = false
+            if type(UnitExists) == "function" then
+                local okExists, ex = pcall(UnitExists, u)
+                if okExists and not IsSecret(ex) and ex then
+                    exists = true
+                end
+            end
+
+            if exists and not IsUnitDeadOrGhostSafe(u) then
+                local visible = true
+                if type(UnitIsVisible) == "function" then
+                    local okVis, vis = pcall(UnitIsVisible, u)
+                    if not okVis or IsSecret(vis) or vis ~= true then
+                        visible = false
+                    end
+                end
+
+                if visible then
+                    totalAllyCount = totalAllyCount + 1
+
+                    if #allies < maxAllies then
+                        local allyName = nil
+                        if NS.GetUnitNameNormalized then
+                            local okName, val = pcall(NS.GetUnitNameNormalized, u)
+                            if okName and type(val) == "string" and not IsSecret(val) and val ~= "" then
+                                allyName = val
+                            end
+                        end
+
+                        local allyKey = allyName and NS.NameKey and NS.NameKey(allyName) or nil
+                        if allyName and allyKey and not seenAllyKeys[allyKey] then
+                            seenAllyKeys[allyKey] = true
+
+                            local allyClass = nil
+                            if type(UnitClass) == "function" then
+                                local okClass, _, cf = pcall(UnitClass, u)
+                                if okClass and type(cf) == "string" and not IsSecret(cf) and cf ~= "" then
+                                    allyClass = cf
+                                end
+                            end
+
+                            local isGuildmate = false
+                            if type(UnitIsInMyGuild) == "function" then
+                                local okGuild, inGuild = pcall(UnitIsInMyGuild, u)
+                                if okGuild and not IsSecret(inGuild) and inGuild == true then
+                                    isGuildmate = true
+                                end
+                            end
+
+                            allies[#allies + 1] = {
+                                name = allyName,
+                                classFile = allyClass,
+                                isGuildmate = isGuildmate,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return allies, totalAllyCount
+end
+
+local function GetActiveAggressorsSnapshot()
+    TrackAggressor("target")
+
+    local sweptAnyPlateToken = false
+    if C_NamePlate and type(C_NamePlate.GetNamePlates) == "function" then
+        local okPlates, plates = pcall(C_NamePlate.GetNamePlates)
+        if okPlates and not IsSecret(plates) and type(plates) == "table" then
+            for i = 1, #plates do
+                local plate = plates[i]
+                if type(plate) == "table" and not IsSecret(plate) then
+                    local token = plate.namePlateUnitToken
+                    if type(token) == "string" and not IsSecret(token) and token ~= "" then
+                        sweptAnyPlateToken = true
+                        TrackAggressor(token)
+                    end
+                end
+            end
+        end
+    end
+
+    if not sweptAnyPlateToken and type(UnitExists) == "function" then
+        for i = 1, 40 do
+            local token = "nameplate" .. i
+            local okEx, ex = pcall(UnitExists, token)
+            if okEx and not IsSecret(ex) and ex then
+                TrackAggressor(token)
+            end
+        end
+    end
+
+    local now = Now()
+    local window = NS.AGGRESSOR_WINDOW or 15
+    local active = {}
+    for key, info in pairs(recentAggressors) do
+        if type(info) ~= "table" or (now - (info.lastInteraction or 0)) > window then
+            recentAggressors[key] = nil
+        else
+            active[#active + 1] = info
+        end
+    end
+
+    table.sort(active, function(a, b)
+        local ta = a.lastInteraction or 0
+        local tb = b.lastInteraction or 0
+        if ta ~= tb then
+            return ta > tb
+        end
+        return (a.name or "") < (b.name or "")
+    end)
+
+    local maxNames = NS.KILL_MAX_NAMES or 5
+    local top5 = {}
+    local limit = math.min(maxNames, #active)
+    for i = 1, limit do
+        local item = active[i]
+        top5[i] = {
+            key = item.key,
+            name = item.name,
+            targetClass = item.targetClass,
+            targetFaction = item.targetFaction,
+            guildName = item.guildName,
+        }
+    end
+
+    return top5, #active
+end
+
+local function RecordDirectKill(victimRawName, victimMeta)
+    if not IsOpenWorld() then
+        return
+    end
+    if IsSecret(victimRawName) or type(victimRawName) ~= "string" then
+        return
+    end
+
+    local normName = NS.NormalizeName and NS.NormalizeName(victimRawName) or nil
+    local victimKey = normName and NS.NameKey and NS.NameKey(normName) or nil
+    if not normName or not victimKey then
+        return
+    end
+
+    local now = Now()
+    local cooldown = NS.KILL_COOLDOWN or 5
+    local zone = GetCurrentZoneName()
+    local entry = (NS.DB and NS.DB.GetEntry) and NS.DB:GetEntry(victimKey) or nil
+
+    local lastPersonal = lastPersonalKill[victimKey]
+    if not lastPersonal or (now - lastPersonal) >= cooldown then
+        lastPersonalKill[victimKey] = now
+
+        local cachedMeta = recentEnemyMeta[victimKey]
+        local aggMeta = recentAggressors[victimKey]
+        local meta = {
+            name = (victimMeta and victimMeta.name)
+                or (cachedMeta and cachedMeta.name)
+                or (aggMeta and aggMeta.name)
+                or (entry and entry.name)
+                or normName,
+            targetClass = (victimMeta and (victimMeta.targetClass or victimMeta.classFile))
+                or (cachedMeta and cachedMeta.targetClass)
+                or (aggMeta and aggMeta.targetClass)
+                or (entry and entry.targetClass)
+                or nil,
+            targetFaction = (victimMeta and (victimMeta.targetFaction or victimMeta.faction))
+                or (cachedMeta and cachedMeta.targetFaction)
+                or (aggMeta and aggMeta.targetFaction)
+                or (entry and entry.targetFaction)
+                or (NS.GetEnemyFaction and NS.GetEnemyFaction())
+                or nil,
+            guildName = (victimMeta and victimMeta.guildName)
+                or (cachedMeta and cachedMeta.guildName)
+                or (aggMeta and aggMeta.guildName)
+                or nil,
+        }
+
+        local allies, allyCount = CollectNearbyVisibleAllies()
+        local _, activeEnemyCount = GetActiveAggressorsSnapshot()
+        local enemyCount = math.max(1, activeEnemyCount or 0)
+
+        if NS.DB and NS.DB.RecordPersonalKill then
+            NS.DB:RecordPersonalKill(meta, allies, allyCount, enemyCount, time(), zone)
+        end
+
+        recentAggressors[victimKey] = nil
+        seenAliveInCombat[victimKey] = nil
+    end
+
+    if not entry or entry.listType ~= NS.LIST_KOS then
+        return
+    end
+
+    local lastSent = lastOutboundKill[victimKey]
+    if lastSent and (now - lastSent) < cooldown then
+        return
+    end
+    lastOutboundKill[victimKey] = now
+
+    local okInfo, playerName, playerClass = pcall(NS.GetPlayerInfo)
+    if not okInfo or IsSecret(playerName) or type(playerName) ~= "string" or playerName == "" then
+        return
+    end
+    if IsSecret(playerClass) or type(playerClass) ~= "string" then
+        playerClass = nil
+    end
+
+    if NS.Comm and NS.Comm.BroadcastKill then
+        NS.Comm:BroadcastKill(entry.name, playerName, playerClass, zone)
+    end
+
+    Detector:HandleIncomingKill(entry.name, playerName, playerClass, zone)
+end
+
+local function HandlePlayerDead()
+    if not IsOpenWorld() then
+        return
+    end
+
+    local top5, totalEnemies = GetActiveAggressorsSnapshot()
+    if #top5 > 0 then
+        local _, allyCount = CollectNearbyVisibleAllies()
+        if NS.DB and NS.DB.RecordPersonalDeath then
+            NS.DB:RecordPersonalDeath(top5, allyCount, totalEnemies, time(), GetCurrentZoneName())
+        end
+    end
+
+    recentAggressors = {}
+    seenAliveInCombat = {}
+end
+
+local function ObserveEnemyLifeState(unit, meta, entry)
+    if not IsOpenWorld() then
+        return
+    end
+    if not meta or not meta.key then
+        return
+    end
+    if not IsAliveTrackableUnit(unit) then
+        return
+    end
+
+    local now = Now()
+    local key = meta.key
+
+    if IsUnitDead(unit) then
+        local seenInfo = seenAliveInCombat[key]
+        if seenInfo then
+            seenAliveInCombat[key] = nil
+            local seenAt = type(seenInfo) == "table" and seenInfo.seenAt or (type(seenInfo) == "number" and seenInfo or 0)
+            if (now - seenAt) <= ALIVE_KILL_WINDOW then
+                local mergedMeta = {
+                    name = meta.name or (type(seenInfo) == "table" and seenInfo.name) or nil,
+                    targetClass = meta.classFile or (type(seenInfo) == "table" and seenInfo.targetClass) or nil,
+                    targetFaction = meta.faction or (type(seenInfo) == "table" and seenInfo.targetFaction) or nil,
+                    guildName = meta.guildName or (type(seenInfo) == "table" and seenInfo.guildName) or nil,
+                }
+                RecordDirectKill(mergedMeta.name or meta.name, mergedMeta)
+            end
+        end
+        return
+    end
+
+    local isEnemyPlayer = (meta.isSameFaction == false)
+        or (meta.isSameFaction == nil and entry and entry.listType == NS.LIST_KOS)
+    if isEnemyPlayer and IsUnitHostile(unit) and IsUnitAlive(unit) and (IsPlayerInCombat() or unit == "target") then
+        local existing = seenAliveInCombat[key]
+        seenAliveInCombat[key] = {
+            name = meta.name,
+            targetClass = meta.classFile or (type(existing) == "table" and existing.targetClass) or nil,
+            targetFaction = meta.faction or (type(existing) == "table" and existing.targetFaction) or nil,
+            guildName = meta.guildName or (type(existing) == "table" and existing.guildName) or nil,
+            seenAt = now,
+        }
+    end
+end
+
+local function ScanUnit(unit)
+    if not IsOpenWorld() then
+        return
+    end
+
+    local meta = ExtractUnitMeta(unit)
+    if not meta then
+        return
+    end
+
+    local entry = (NS.DB and NS.DB.GetEntry) and NS.DB:GetEntry(meta.key) or nil
+
+    if meta.isSameFaction == false then
+        if NS.DB and NS.DB.RecordRecentlySeen then
+            NS.DB:RecordRecentlySeen({
+                name = meta.name,
+                targetClass = meta.classFile,
+                targetFaction = meta.faction,
+                level = meta.level,
+                guildName = meta.guildName,
+                zone = GetCurrentZoneName(),
+                timestamp = time(),
+            })
+        end
+        CacheRecentEnemyMeta(meta)
+        TrackAggressor(unit, meta)
+    end
+
+    if entry then
+        if meta.faction and NS.DB and NS.DB.UpdateTargetFaction then
+            NS.DB:UpdateTargetFaction(entry.key, meta.faction)
+        end
+        HandleDetectedEntry(entry, meta.classFile, meta.isSameFaction, meta.faction)
+    end
+
+    ObserveEnemyLifeState(unit, meta, entry)
 end
 
 local function CheckUnitHealthOrFlags(unit)
@@ -677,12 +1103,17 @@ local function CheckUnitHealthOrFlags(unit)
         return
     end
 
-    local entry = ResolveUnitEntry(unit)
-    if not entry or entry.listType ~= NS.LIST_KOS then
+    local meta = ExtractUnitMeta(unit)
+    if not meta then
         return
     end
 
-    ObserveKoSLifeState(unit, entry)
+    local entry = (NS.DB and NS.DB.GetEntry) and NS.DB:GetEntry(meta.key) or nil
+    if meta.isSameFaction == false then
+        CacheRecentEnemyMeta(meta)
+        TrackAggressor(unit, meta)
+    end
+    ObserveEnemyLifeState(unit, meta, entry)
 end
 
 local function HandleHonorGainChat(msg)
@@ -797,13 +1228,6 @@ end
 local function OnListUpdated()
     if not (NS.DB and NS.DB.GetEntry) then
         return
-    end
-
-    for key in pairs(seenAliveInCombat) do
-        local entry = NS.DB:GetEntry(key)
-        if not entry or entry.listType ~= NS.LIST_KOS then
-            seenAliveInCombat[key] = nil
-        end
     end
 
     SyncRecentSightings()
@@ -948,6 +1372,7 @@ local function OnWorldStateChanged(isOpenWorld)
     if not isOpenWorld then
         recentSightings = {}
         seenAliveInCombat = {}
+        recentAggressors = {}
         StopCleanupTicker()
         RefreshSightingsUI(true)
     end
@@ -972,12 +1397,22 @@ local function OnEvent(_, event, arg1)
         if type(arg1) == "string" and not IsSecret(arg1) then
             if string.match(arg1, "^party%d+$") or string.match(arg1, "^raid%d+$") then
                 ScanUnit(arg1 .. "target")
+            elseif arg1 == "target" or IsNameplateUnit(arg1) then
+                TrackAggressor(arg1)
+            end
+        end
+    elseif event == "UNIT_SPELLCAST_START" or event == "UNIT_SPELLCAST_SUCCEEDED" then
+        if type(arg1) == "string" and not IsSecret(arg1) then
+            if arg1 == "target" or IsNameplateUnit(arg1) then
+                TrackAggressor(arg1)
             end
         end
     elseif event == "UNIT_HEALTH" or event == "UNIT_FLAGS" then
         CheckUnitHealthOrFlags(arg1)
     elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" or event == "CHAT_MSG_SYSTEM" then
         HandleHonorGainChat(arg1)
+    elseif event == "PLAYER_DEAD" then
+        HandlePlayerDead()
     end
 end
 
@@ -1176,10 +1611,13 @@ function Detector:Init()
     SafeRegisterEvent(eventFrame, "PLAYER_TARGET_CHANGED")
     SafeRegisterEvent(eventFrame, "NAME_PLATE_UNIT_ADDED")
     SafeRegisterEvent(eventFrame, "UNIT_TARGET")
+    SafeRegisterEvent(eventFrame, "UNIT_SPELLCAST_START")
+    SafeRegisterEvent(eventFrame, "UNIT_SPELLCAST_SUCCEEDED")
     SafeRegisterEvent(eventFrame, "UNIT_HEALTH")
     SafeRegisterEvent(eventFrame, "UNIT_FLAGS")
     SafeRegisterEvent(eventFrame, "CHAT_MSG_SYSTEM")
     SafeRegisterEvent(eventFrame, "CHAT_MSG_COMBAT_HONOR_GAIN")
+    SafeRegisterEvent(eventFrame, "PLAYER_DEAD")
     SafeRegisterEvent(eventFrame, "GROUP_ROSTER_UPDATE")
     SafeRegisterEvent(eventFrame, "GROUP_JOINED")
 

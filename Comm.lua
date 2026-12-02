@@ -732,6 +732,18 @@ function NS.Comm:BroadcastDelete(key, deletedAt, deletedBy)
     end
 end
 
+function NS.Comm:BroadcastKillHistoryRecord(nameKey, rec)
+    if not nameKey or type(rec) ~= "table" then
+        return false
+    end
+    local payload = BuildKillHistoryPayload(nameKey, rec)
+    if payload and #payload <= MAX_PAYLOAD_BYTES then
+        Enqueue(payload, true)
+        return true
+    end
+    return false
+end
+
 function NS.Comm:BroadcastKill(victimName, killerName, killerClass, zone)
     local normVictim = NS.NormalizeName(victimName)
     local normKiller = NS.NormalizeName(killerName)
